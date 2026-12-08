@@ -41,6 +41,16 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --no-cache-dir fastapi==0.163.1 uvicorn==0.54.0 litellm==1.109.1 jsonschema==4.26.0 cryptography==50.0.2
+          .venv/bin/python -c '
+          import site, sys
+          from pathlib import Path
+          allowed = {"distutils-precedence.pth", "_virtualenv.pth", "easy-install.pth"}
+          bad = [str(p) for sp in site.getsitepackages() for p in Path(sp).glob("*.pth") if p.name not in allowed and not p.name.startswith("_editable_impl_")]
+          if bad:
+              print("UNEXPECTED .pth FILES:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("Python .pth guard OK (0 unexpected files)")
+          '
       - name: Install JS workspace packages and build Next.js UI
         working-directory: app
         run: |
