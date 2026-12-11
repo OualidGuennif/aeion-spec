@@ -1,0 +1,34 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests"
+  ],
+  "minimumReleaseAge": "14 days",
+  "internalChecksFilter": "strict",
+  "prHourlyLimit": 4,
+  "prConcurrentLimit": 6,
+  "dependencyDashboard": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": "0 days",
+    "labels": ["security", "cve-fast-lane"]
+  },
+  "packageRules": [
+    {
+      "matchManagers": [
+        "github-actions",
+        "dockerfile",
+        "docker-compose",
+        "npm",
+        "bun",
+        "pep621",
+        "pip_requirements",
+        "maven",
+        "gradle"
+      ],
+      "minimumReleaseAge": "14 days"
+    }
+  ]
+}
