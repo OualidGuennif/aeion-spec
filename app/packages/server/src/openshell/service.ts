@@ -351,6 +351,84 @@ function multipartBoundary(contentType: string | null): string | null {
   return MULTIPART_BOUNDARY.test(boundary) ? boundary : null;
 }
 
+const LF = 0x0a;
+const CR = 0x0d;
+const SPACE = 0x20;
+const TAB = 0x09;
+const DASH = 0x2d;
+
+/**
+ * Counts the delimiter lines of a multipart body as it streams. RFC 2046 puts a delimiter at the start
+ * of a line (`CRLF--boundary`, or `--boundary` opening the body), followed by optional spaces and CRLF,
+ * or by `--` for the close. A `--boundary` in a part's bytes, a zip's for one, is content, not a
+ * delimiter. So an occurrence counts when it is at the start of a line (after LF, CRLF included) or
+ * followed by CR, LF, a space, a tab or `--`: a superset of the RFC's delimiters, and of looser
+ * parsers' (bare LF, a delimiter not after a line break), so the count never falls below the parts the
+ * form parser builds. Delimiters after the close count too: a parser may read up to the last one.
+ * A boundary cut between two chunks, or whose next bytes are still to come, is judged once they arrive,
+ * and counted once.
+ */
+export class MultipartDelimiterCounter {
+  count = 0;
+  private readonly dashBoundary: Buffer;
+  // The bytes not yet judged, after the one byte before them (which tells a line start). The body's
+  // start is a line start: the window starts with a virtual LF.
+  private window = Buffer.from([LF]);
+  // Where in `window` the next occurrence may start: 0 before any byte, then 1.
+  private from = 0;
+
+  constructor(boundary: string) {
+    this.dashBoundary = Buffer.from(`--${boundary}`);
+  }
+
+  /** Counts the delimiters `chunk` completes; bytes it cannot judge yet are kept, at most 74. */
+  push(chunk: Uint8Array): void {
+    this.scan(Buffer.concat([this.window, chunk]), false);
+  }
+
+  /** At the end of the body: a boundary still waiting for its next bytes counts. */
+  finish(): void {
+    this.scan(this.window, true);
+  }
+
+  private scan(window: Buffer, final: boolean): void {
+    const length = this.dashBoundary.length;
+    // Every occurrence starting before `keep` is judged. One starting past the window's last `length`
+    // bytes may still be cut by its end.
+    let keep = Math.max(this.from, window.length - length);
+    for (let at = window.indexOf(this.dashBoundary, this.from); at !== -1; at = window.indexOf(this.dashBoundary, at + 1)) {
+      const verdict = this.isDelimiter(window, at, final);
+      if (verdict === undefined) {
+        keep = at;
+        break;
+      }
+      if (verdict) this.count += 1;
+      keep = Math.max(keep, at + 1);
+    }
+    // The byte before `keep` is kept to judge the occurrence that may start there.
+    const start = Math.max(0, keep - 1);
+    this.window = Buffer.from(window.subarray(start));
+    this.from = keep - start;
+  }
+
+  /** Whether the occurrence at `at` is a delimiter; undefined when that depends on bytes still to come. */
+  private isDelimiter(window: Buffer, at: number, final: boolean): boolean | undefined {
+    // `at` is at least 1: the window always holds the byte before an occurrence.
+    if (window[at - 1] === LF) return true;
+    const next = at + this.dashBoundary.length;
+    if (next >= window.length) return final ? true : undefined;
+    const byte = window[next];
+    if (byte === CR || byte === LF || byte === SPACE || byte === TAB) return true;
+    if (byte !== DASH) return false;
+    if (next + 1 >= window.length) return final ? true : undefined;
+    return window[next + 1] === DASH;
+  }
+}
+
+function tooManyFields(): Error {
+  return new Error("Upload form has too many fields; nothing was kept.");
+}
+
 /**
  * Parses a multipart upload whose body must stay within `maxBytes` and `MAX_UPLOAD_FORM_PARTS` parts,
  * and arrive within `deadlineMs` when that is a finite number (null: no deadline). Anything but
@@ -382,11 +460,8 @@ export async function readUploadFormWithin(
     controller.error(err);
     reader.cancel(err.message).catch(() => undefined);
   };
-  // Every part starts with one delimiter and the close adds one. A delimiter cut between two chunks is
-  // found in the carry, the previous chunk's last bytes, which are too few to hold a whole one.
-  const delimiter = Buffer.from(`--${boundary}`);
-  let carry = Buffer.alloc(0);
-  let delimiters = 0;
+  // Every part starts with one delimiter and the close adds one.
+  const delimiters = new MultipartDelimiterCounter(boundary);
   let total = 0;
   const bounded = new ReadableStream<Uint8Array>({
     start(c) {
@@ -397,6 +472,12 @@ export async function readUploadFormWithin(
       // A read that ends because the source was cancelled is not a finished body.
       if (failure) return;
       if (done) {
+        // A boundary in the body's last bytes is judged now, before the parser sees the end.
+        delimiters.finish();
+        if (delimiters.count > MAX_UPLOAD_FORM_PARTS + 1) {
+          stop(tooManyFields());
+          return;
+        }
         complete = true;
         c.close();
         return;
@@ -406,15 +487,11 @@ export async function readUploadFormWithin(
         stop(new PayloadTooLargeError(`Upload exceeds the ${maxBytes / MIB} MiB body limit; nothing was kept.`));
         return;
       }
-      const window = Buffer.concat([carry, value]);
-      for (let at = window.indexOf(delimiter); at !== -1; at = window.indexOf(delimiter, at + 1)) {
-        delimiters += 1;
-      }
-      if (delimiters > MAX_UPLOAD_FORM_PARTS + 1) {
-        stop(new Error("Upload form has too many fields; nothing was kept."));
+      delimiters.push(value);
+      if (delimiters.count > MAX_UPLOAD_FORM_PARTS + 1) {
+        stop(tooManyFields());
         return;
       }
-      carry = Buffer.from(window.subarray(Math.max(0, window.length - (delimiter.length - 1))));
       c.enqueue(value);
     },
     cancel(reason) {

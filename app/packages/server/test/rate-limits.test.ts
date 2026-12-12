@@ -8,7 +8,7 @@ process.env.AEION_LLM = "mock";
 process.env.AEION_SKIP_GITHUB_API = "1";
 
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { OpenShellScanSummary } from "@aeion-spec/shared";
@@ -612,6 +612,46 @@ describe("Invite snapshot budget at keep time", () => {
   });
 });
 
+// A one-file zip, written by Python so the test needs no zip library.
+function writeZip(dir: string, files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" }): string {
+  const zipPath = join(dir, "src.zip");
+  const made = Bun.spawnSync([
+    PYTHON_BIN,
+    "-c",
+    'import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], "w") as z:\n    for name, text in json.loads(sys.argv[2]).items():\n        z.writestr(name, text)\n',
+    zipPath,
+    JSON.stringify(files),
+  ]);
+  expect(made.exitCode).toBe(0);
+  return zipPath;
+}
+
+// A browser-style boundary, and a stored (uncompressed) zip whose file holds it mid-line, followed by
+// bytes no delimiter has: content the form parser leaves in the part, which the part cap must not count.
+const BOUNDARY_IN_ZIP = "----AeionFormBoundary7MA4YWxkTrZu0gW";
+function zipHoldingBoundary(dir: string, boundary = BOUNDARY_IN_ZIP): Uint8Array<ArrayBuffer> {
+  const text = ["x", "-x", ".", "=", "/"].map((after) => `see --${boundary}${after} here;`).join(" ");
+  return new Uint8Array(readFileSync(writeZip(dir, { "src/a.ts": `// ${text.repeat(3)}\nexport const a = 1;\n` })));
+}
+
+// A multipart body of one part, `archive`, holding `zip` as is.
+function archiveBody(boundary: string, zip: Uint8Array): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="archive"; filename="src.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+      zip,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]),
+  );
+}
+
+function occurrences(bytes: Uint8Array, text: string): number {
+  const haystack = Buffer.from(bytes);
+  let count = 0;
+  for (let at = haystack.indexOf(text); at !== -1; at = haystack.indexOf(text, at + 1)) count += 1;
+  return count;
+}
+
 describe("Invite upload route", () => {
   type InviteUser = { session: string; csrf: string };
   async function send(
@@ -644,20 +684,6 @@ describe("Invite upload route", () => {
     });
     expect(created.status).toBe(200);
     return created.json!.project.id as string;
-  }
-
-  // A one-file zip, written by Python so the test needs no zip library.
-  function writeZip(dir: string, files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" }): string {
-    const zipPath = join(dir, "src.zip");
-    const made = Bun.spawnSync([
-      PYTHON_BIN,
-      "-c",
-      'import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], "w") as z:\n    for name, text in json.loads(sys.argv[2]).items():\n        z.writestr(name, text)\n',
-      zipPath,
-      JSON.stringify(files),
-    ]);
-    expect(made.exitCode).toBe(0);
-    return zipPath;
   }
 
   async function archiveForm(zipPath: string): Promise<FormData> {
@@ -704,6 +730,27 @@ describe("Invite upload route", () => {
 
       // The failures released the gate and the session mark: the next upload runs.
       expect((await upload(await validForm())).status).toBe(200);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  test("an archive whose bytes hold the request's boundary uploads like any other", async () => {
+    const u = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-boundary-route-"));
+    try {
+      const projectId = await createProject(u, "Boundary Upload");
+      const zip = zipHoldingBoundary(tmp);
+      // More boundaries than the cap allows delimiters: counting them all refused this upload (400).
+      expect(occurrences(zip, `--${BOUNDARY_IN_ZIP}`)).toBeGreaterThan(MAX_UPLOAD_FORM_PARTS + 1);
+      const res = await send(`/api/projects/${projectId}/source/upload`, u, {
+        method: "POST",
+        body: archiveBody(BOUNDARY_IN_ZIP, zip),
+        contentType: `multipart/form-data; boundary=${BOUNDARY_IN_ZIP}`,
+      });
+      expect(res.status).toBe(200);
+      expect((await send(`/api/projects/${projectId}/source/files`, u)).json!.files).toEqual(["src/a.ts"]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       await post("/api/auth/logout", { session: u.session });
@@ -896,9 +943,9 @@ describe("Bounded upload body read", () => {
     `--${boundary}--\r\n`;
 
   // A body source that records whether it was read or cancelled; it is read only when asked.
-  function trackedSource(chunks: string[], delayMs = 0) {
+  function trackedSource(chunks: (string | Uint8Array)[], delayMs = 0) {
     const state = { pulls: 0, cancelled: false };
-    const queue = chunks.map((chunk) => new TextEncoder().encode(chunk));
+    const queue = chunks.map((chunk) => (typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk));
     const stream = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
@@ -979,6 +1026,61 @@ describe("Bounded upload body read", () => {
     const { stream, state } = trackedSource(overCap);
     await expect(readUploadFormWithin(requestOf(stream, header), 5_000)).rejects.toThrow("too many fields");
     expect(state.cancelled).toBe(true);
+  });
+
+  test("an archive whose bytes hold the boundary mid-line is one part, read byte for byte however the body is cut", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-boundary-zip-"));
+    try {
+      const zip = zipHoldingBoundary(tmp);
+      expect(occurrences(zip, `--${BOUNDARY_IN_ZIP}`)).toBeGreaterThan(MAX_UPLOAD_FORM_PARTS + 1);
+      const body = Buffer.from(archiveBody(BOUNDARY_IN_ZIP, zip));
+      const dashBoundary = `--${BOUNDARY_IN_ZIP}`;
+      // Cut right after every boundary, so the bytes that tell a delimiter from content come later. Each
+      // chunk is a copy of its own.
+      const cutAfterBoundaries: Uint8Array[] = [];
+      let from = 0;
+      for (let at = body.indexOf(dashBoundary); at !== -1; at = body.indexOf(dashBoundary, at + 1)) {
+        cutAfterBoundaries.push(new Uint8Array(body.subarray(from, at + dashBoundary.length)));
+        from = at + dashBoundary.length;
+      }
+      cutAfterBoundaries.push(new Uint8Array(body.subarray(from)));
+      const oneByteEach = Array.from(body, (byte) => new Uint8Array([byte]));
+      for (const chunks of [[new Uint8Array(body)], cutAfterBoundaries, oneByteEach]) {
+        const form = await readUploadFormWithin(
+          requestOf(trackedSource(chunks).stream, `multipart/form-data; boundary=${BOUNDARY_IN_ZIP}`),
+          5_000,
+        );
+        expect([...form.keys()]).toEqual(["archive"]);
+        const file = form.get("archive") as File;
+        expect(file.name).toBe("src.zip");
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(zip);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("delimiters a looser parser might read still count: after a bare LF, mid-line, or past the close", async () => {
+    const over = MAX_UPLOAD_FORM_PARTS + 1;
+    for (const body of [
+      multipartOf("zz", over).replaceAll("\r\n", "\n"),
+      multipartOf("zz", over).replaceAll("\r\n--zz", "--zz"),
+      multipartOf("zz", 1) + multipartOf("zz", MAX_UPLOAD_FORM_PARTS),
+    ]) {
+      const { stream, state } = trackedSource([body]);
+      await expect(readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), 5_000)).rejects.toThrow(
+        "Upload form has too many fields; nothing was kept.",
+      );
+      expect(state.cancelled).toBe(true);
+    }
+  });
+
+  test("a boundary in the body's last bytes is judged at its end", async () => {
+    // Five openings, the most the cap allows, then a boundary the body ends on, its next bytes never sent.
+    const body = multipartOf("zz", MAX_UPLOAD_FORM_PARTS + 1).replaceAll("\r\n--zz", "--zz").slice(0, -"--\r\n".length);
+    expect(body.endsWith("--zz")).toBe(true);
+    const read = readUploadFormWithin(requestOf(trackedSource([body]).stream, "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("Upload form has too many fields; nothing was kept.");
   });
 
   test("without a deadline (null or Infinity) no timer is set: a body that arrives late still parses", async () => {

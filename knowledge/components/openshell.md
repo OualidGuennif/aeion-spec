@@ -95,7 +95,11 @@ files in RAM only; registered projects get read-only (`0444`) files under
   - more than 4 parts (`MAX_UPLOAD_FORM_PARTS`; the web client sends one, `archive`), with 400
     (`Upload form has too many fields; nothing was kept.`). The delimiters are counted as the body
     streams, one cut between two chunks once, and the read stops past 5 (4 openings and the close):
-    an upper bound on the parts the parser would build, which it builds before the route looks;
+    an upper bound on the parts the parser would build, which it builds before the route looks. A
+    `--boundary` counts when it starts a line (after LF, so CRLF too, or opening the body) or is
+    followed by CR, LF, a space, a tab or `--`, past the close too: every delimiter RFC 2046 or a
+    looser parser reads. One inside a part, a zip holding the boundary's bytes, is content and does
+    not count, so a single-archive form is never refused for its archive's bytes;
   - more than 106 MiB, with 413, a bound that holds through `app.handle`, where
     `maxRequestBodySize` does not apply; and a body that is not valid multipart, with 400.
 - An invite upload also reads its body, inside the slot, under one overall deadline of 120 s
