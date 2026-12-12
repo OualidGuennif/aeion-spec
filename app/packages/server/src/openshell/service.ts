@@ -16,6 +16,7 @@ import {
   type OpenShellScanSummary,
   type SessionMode,
 } from "@aeion-spec/shared";
+import { ConcurrencyGate, TooManyRequestsError } from "../auth/limits.ts";
 import { inviteWorkspaceExists } from "../db/repository.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../../..");
@@ -45,24 +46,135 @@ interface ProbeResult {
   landlockActive: boolean;
 }
 
+interface SnapshotEntry {
+  sessionMode: SessionMode;
+  ownerSessionId: string;
+  files: Record<string, string>;
+  summary: OpenShellScanSummary;
+}
+
 // Volatile in-memory workspace storage keyed by projectId.
 // Used for invite sessions (never persisted to disk) and fast read-only slice queries.
-const snapshotRegistry = new Map<
-  string,
-  {
-    sessionMode: SessionMode;
-    ownerSessionId: string;
-    files: Record<string, string>;
-    summary: OpenShellScanSummary;
+const snapshotRegistry = new Map<string, SnapshotEntry & { bytes: number }>();
+
+// All invite snapshots together stay under one RAM budget, whatever the number of sessions.
+export const INVITE_SNAPSHOT_BUDGET_BYTES = 512 * 1024 * 1024;
+let inviteSnapshotBytesUsed = 0;
+
+export function inviteSnapshotBytes(): number {
+  return inviteSnapshotBytesUsed;
+}
+
+function snapshotBytes(files: Record<string, string>): number {
+  let total = 0;
+  for (const [path, text] of Object.entries(files)) {
+    total += Buffer.byteLength(path, "utf8") + Buffer.byteLength(text, "utf8");
   }
->();
+  return total;
+}
+
+function dropSnapshot(projectId: string): void {
+  const entry = snapshotRegistry.get(projectId);
+  if (!entry) return;
+  inviteSnapshotBytesUsed -= entry.bytes;
+  snapshotRegistry.delete(projectId);
+}
+
+const MIB = 1024 * 1024;
+
+// The most an invite import's helper may write to stdout; the helper stops itself first, at its share.
+export const MAX_INVITE_IMPORT_OUTPUT_BYTES = 40 * MIB;
+// Left out of the helper's share for the result's counts, digest and at most 100 rejected entries.
+const HELPER_METADATA_BYTES = 1 * MIB;
+const MAX_HELPER_STDERR_BYTES = 1 * MIB;
+// The data segment of an invite import's helper, set by the kernel (RLIMIT_DATA); a git clone inherits it.
+export const MAX_INVITE_HELPER_MEMORY_BYTES = 256 * MIB;
+
+// The RAM of one invite import, and the gate below runs one at a time: the request body (<= 106 MiB,
+// bounded by the server), the parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB,
+// kernel-enforced); its stdout read by the server (<= 40 MiB, briefly twice while joined), then the
+// decoded text and the parsed files (at most 2 bytes per character each, <= 80 MiB each). Their sum,
+// about 0.8 GiB, bounds the import in flight before garbage collection; the budget above bounds only
+// kept snapshots, so invite RAM stays within about 1.3 GiB in all.
+const inviteImportGate = new ConcurrencyGate(1, 4);
+// Invite sessions with an import queued or running: one each, so that one session cannot fill the queue.
+const inviteImportSessions = new Set<string>();
+
+/**
+ * Runs one invite import: at most one at a time with four waiting, and one per invite session; past
+ * either, throws TooManyRequestsError. The slot and the session mark are released however `task` ends.
+ */
+export async function runInviteImport<T>(ownerSessionId: string, task: () => Promise<T>): Promise<T> {
+  if (inviteImportSessions.has(ownerSessionId)) {
+    throw new TooManyRequestsError("An import is already in progress for this session; retry when it ends.", 5);
+  }
+  inviteImportSessions.add(ownerSessionId);
+  try {
+    return await inviteImportGate.run(task);
+  } finally {
+    inviteImportSessions.delete(ownerSessionId);
+  }
+}
+
+/**
+ * Keeps an invite snapshot in RAM, replacing the project's previous one. Throws TooManyRequestsError,
+ * keeping nothing and leaving the previous snapshot, when the kept snapshots would pass the budget once
+ * this one replaces the project's previous one.
+ */
+export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry): void {
+  const bytes = snapshotBytes(entry.files);
+  const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
+  // Net of the replaced snapshot: a smaller re-import is kept even when the budget is nearly full.
+  if (inviteSnapshotBytesUsed - replacedBytes + bytes > INVITE_SNAPSHOT_BUDGET_BYTES) {
+    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+  }
+  dropSnapshot(projectId);
+  snapshotRegistry.set(projectId, { ...entry, bytes });
+  inviteSnapshotBytesUsed += bytes;
+}
 
 // The GitHub clone alone may take 90 s; the walk and the scrub get the rest.
 const HELPER_TIMEOUT_MS = 180_000;
 
+/**
+ * Reads a helper's output as UTF-8, at most `maxBytes`. Past that it calls `onOverflow` (the caller
+ * stops the helper), cancels the stream and throws PayloadTooLargeError.
+ */
+export async function readHelperOutput(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  onOverflow: () => void,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        onOverflow();
+        await reader.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError(
+          `OpenShell helper output exceeds the ${maxBytes / MIB} MiB limit; nothing was kept.`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = Buffer.concat(chunks, total);
+  // The chunks go before decoding, so the bytes are held once while the text is built.
+  chunks.length = 0;
+  return joined.toString("utf8");
+}
+
 async function runPythonScript<T>(
   script: string,
   payload: Record<string, unknown>,
+  maxStdoutBytes = Number.POSITIVE_INFINITY,
 ): Promise<T> {
   const proc = Bun.spawn([PYTHON_BIN, script], {
     stdin: "pipe",
@@ -77,11 +189,24 @@ async function runPythonScript<T>(
     timedOut = true;
     proc.kill();
   }, HELPER_TIMEOUT_MS);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).finally(() => clearTimeout(deadline));
+  const stopHelper = () => proc.kill();
+  let stdout: string;
+  let stderr: string;
+  let code: number;
+  try {
+    [stdout, stderr, code] = await Promise.all([
+      readHelperOutput(proc.stdout, maxStdoutBytes, stopHelper),
+      readHelperOutput(proc.stderr, MAX_HELPER_STDERR_BYTES, stopHelper),
+      proc.exited,
+    ]);
+  } catch (err) {
+    // An output past its cap fails the run; the helper is gone before the error leaves.
+    proc.kill();
+    await proc.exited;
+    throw err;
+  } finally {
+    clearTimeout(deadline);
+  }
   if (timedOut) {
     throw new Error(`OpenShell helper stopped after ${HELPER_TIMEOUT_MS / 1000} s.`);
   }
@@ -118,34 +243,42 @@ export async function readBoundedUploadBytes(
       `Upload size (${file.size} bytes) exceeds strict 100 MiB ceiling (${MAX_UPLOAD_BYTES} bytes).`,
     );
   }
+  // Each chunk is copied into one buffer of the file's size as it arrives: the chunks are never all held.
+  const out = new Uint8Array(file.size);
   const reader = file.stream().getReader();
-  const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      if (total > MAX_UPLOAD_BYTES) {
+      if (total + value.byteLength > out.byteLength) {
         await reader.cancel("Exceeded 100 MiB upload ceiling");
         throw new PayloadTooLargeError(
-          `Upload aborted at byte ${total}: exceeds strict 100 MiB ceiling.`,
+          `Upload aborted at byte ${total + value.byteLength}: exceeds strict 100 MiB ceiling.`,
         );
       }
-      chunks.push(value);
+      out.set(value, total);
+      total += value.byteLength;
     }
   } finally {
     reader.releaseLock();
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+  return total === out.byteLength ? out : out.subarray(0, total);
 }
 
+// Payload limits for one helper run: invite imports are capped, authenticated imports are not.
+function helperLimits(invite: boolean): { maxOutputBytes: number | null; maxMemoryBytes: number | null } {
+  return {
+    maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
+    maxMemoryBytes: invite ? MAX_INVITE_HELPER_MEMORY_BYTES : null,
+  };
+}
+
+/**
+ * Quarantines an uploaded archive and keeps its snapshot. It never takes the invite import gate: an
+ * invite caller already holds it (the upload route takes it before reading the body), and a second
+ * wait on a one-slot gate would never end.
+ */
 export async function ingestUploadedArchive(params: {
   projectId: string;
   sessionMode: SessionMode;
@@ -156,17 +289,18 @@ export async function ingestUploadedArchive(params: {
   if (params.archiveBytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new PayloadTooLargeError("Archive exceeds strict 100 MiB ceiling.");
   }
+  const invite = params.sessionMode === "invite";
   const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
   try {
     const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
     const tempArchive = join(tempDir, safeName);
     writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-    const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-      action: "quarantine_archive",
-      archivePath: tempArchive,
-      filename: safeName,
-    });
-    return registerQuarantinedSource({
+    const q = await runPythonScript<QuarantineResult>(
+      QUARANTINE_PY,
+      { action: "quarantine_archive", archivePath: tempArchive, filename: safeName, ...helperLimits(invite) },
+      invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
+    );
+    return await registerQuarantinedSource({
       projectId: params.projectId,
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
@@ -178,6 +312,7 @@ export async function ingestUploadedArchive(params: {
   }
 }
 
+/** Clones and quarantines a GitHub repository and keeps its snapshot; an invite import takes the gate here. */
 export async function ingestGithubSource(params: {
   projectId: string;
   sessionMode: SessionMode;
@@ -186,21 +321,30 @@ export async function ingestGithubSource(params: {
   repoUrl: string;
   githubToken?: string;
 }): Promise<OpenShellScanSummary> {
-  if (params.githubToken) {
-    await verifyGithubTokenScope(params.repoUrl, params.githubToken);
-  }
-  const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-    action: "quarantine_github",
-    repoUrl: params.repoUrl,
-    token: params.githubToken ?? null,
-  });
-  return registerQuarantinedSource({
-    projectId: params.projectId,
-    sessionMode: params.sessionMode,
-    ownerSessionId: params.ownerSessionId,
-    sourceKind: params.sourceKind,
-    quarantine: q,
-  });
+  const invite = params.sessionMode === "invite";
+  const ingest = async () => {
+    if (params.githubToken) {
+      await verifyGithubTokenScope(params.repoUrl, params.githubToken);
+    }
+    const q = await runPythonScript<QuarantineResult>(
+      QUARANTINE_PY,
+      {
+        action: "quarantine_github",
+        repoUrl: params.repoUrl,
+        token: params.githubToken ?? null,
+        ...helperLimits(invite),
+      },
+      invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
+    );
+    return registerQuarantinedSource({
+      projectId: params.projectId,
+      sessionMode: params.sessionMode,
+      ownerSessionId: params.ownerSessionId,
+      sourceKind: params.sourceKind,
+      quarantine: q,
+    });
+  };
+  return invite ? runInviteImport(params.ownerSessionId, ingest) : ingest();
 }
 
 async function verifyGithubTokenScope(
@@ -269,21 +413,21 @@ async function registerQuarantinedSource(params: {
     if (!inviteWorkspaceExists(ownerSessionId)) {
       throw new Error("The invite session ended during the import; nothing was kept.");
     }
-    snapshotRegistry.set(projectId, {
+    keepInviteSnapshot(projectId, {
       sessionMode,
       ownerSessionId,
       files: quarantine.files,
       summary,
     });
   } else {
-    snapshotRegistry.delete(projectId);
+    dropSnapshot(projectId);
   }
   return summary;
 }
 
 export function clearInviteSandboxes(ownerSessionId: string): void {
   for (const [projectId, entry] of snapshotRegistry.entries()) {
-    if (entry.ownerSessionId === ownerSessionId) snapshotRegistry.delete(projectId);
+    if (entry.ownerSessionId === ownerSessionId) dropSnapshot(projectId);
   }
 }
 

@@ -6,6 +6,7 @@ import {
   destroyInviteWorkspace,
   StoreRepository,
 } from "../db/repository.ts";
+import { loginBackoff, passwordHashGate, type LoginOutcome } from "./limits.ts";
 
 export const SESSION_COOKIE_NAME = "aeion_session";
 
@@ -59,8 +60,14 @@ const PASSWORD_HASH_OPTIONS = { algorithm: "argon2id", memoryCost: 65536, timeCo
 // An unknown email still pays for one verification, so response time does not reveal which emails exist.
 let dummyHashPromise: Promise<string> | null = null;
 function dummyPasswordHash(): Promise<string> {
-  dummyHashPromise ??= Bun.password.hash(crypto.randomUUID(), PASSWORD_HASH_OPTIONS);
-  return dummyHashPromise;
+  if (dummyHashPromise) return dummyHashPromise;
+  const pending = passwordHashGate.run(() => Bun.password.hash(crypto.randomUUID(), PASSWORD_HASH_OPTIONS));
+  dummyHashPromise = pending;
+  // A refusal from a busy gate is not cached; the next login computes it again.
+  pending.catch(() => {
+    if (dummyHashPromise === pending) dummyHashPromise = null;
+  });
+  return pending;
 }
 
 export async function registerUser(input: {
@@ -76,7 +83,7 @@ export async function registerUser(input: {
   if (existing) {
     throw new AuthConflictError("An account with this email already exists.");
   }
-  const passwordHash = await Bun.password.hash(input.password, PASSWORD_HASH_OPTIONS);
+  const passwordHash = await passwordHashGate.run(() => Bun.password.hash(input.password, PASSWORD_HASH_OPTIONS));
   const { user, builderTokenPlain } = StoreRepository.createPersistentUser({
     email: input.email,
     displayName: input.displayName,
@@ -98,33 +105,40 @@ export async function registerUser(input: {
   };
 }
 
-export async function loginUser(input: {
-  email: string;
-  password: string;
-}): Promise<{ rawToken: string; user: SessionUser }> {
-  const existing = StoreRepository.findPersistentUserByEmail(input.email);
-  const valid = await Bun.password.verify(
-    input.password,
-    existing?.passwordHash ?? (await dummyPasswordHash()),
-  );
-  if (!existing || !valid) {
-    throw new UnauthorizedError("Invalid email or password.");
+// Throws TooManyRequestsError, before any hashing, while this client is locked out for this email.
+export async function loginUser(
+  input: { email: string; password: string },
+  clientKey: string,
+): Promise<{ rawToken: string; user: SessionUser }> {
+  // Reserve the attempt first: a locked pair costs no hashing, whether or not the account exists.
+  const attempt = loginBackoff.begin(clientKey, input.email);
+  let outcome: LoginOutcome = "error";
+  try {
+    const existing = StoreRepository.findPersistentUserByEmail(input.email);
+    const hash = existing?.passwordHash ?? (await dummyPasswordHash());
+    const valid = await passwordHashGate.run(() => Bun.password.verify(input.password, hash));
+    if (!existing || !valid) {
+      outcome = "failure";
+      throw new UnauthorizedError("Invalid email or password.");
+    }
+    outcome = "success";
+    const { rawToken, session } = StoreRepository.createPersistentSession(existing.id);
+    return {
+      rawToken,
+      user: {
+        id: existing.id,
+        email: existing.email,
+        displayName: existing.displayName,
+        mode: "authenticated",
+        expiresAt: session.expiresAt,
+        csrfToken: session.csrfToken,
+        builderTokenPreview: existing.builderTokenPreview,
+      },
+    };
+  } finally {
+    // Always settle: a wrong password counts, any other error only releases the slot.
+    loginBackoff.finish(attempt, outcome);
   }
-  const { rawToken, session } = StoreRepository.createPersistentSession(
-    existing.id,
-  );
-  return {
-    rawToken,
-    user: {
-      id: existing.id,
-      email: existing.email,
-      displayName: existing.displayName,
-      mode: "authenticated",
-      expiresAt: session.expiresAt,
-      csrfToken: session.csrfToken,
-      builderTokenPreview: existing.builderTokenPreview,
-    },
-  };
 }
 
 export function startInviteSession(): {

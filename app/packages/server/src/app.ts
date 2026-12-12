@@ -39,6 +39,7 @@ import {
   startInviteSession,
   UnauthorizedError,
 } from "./auth/service.ts";
+import { clientKeyFor, clientLimits, type FixedWindowLimiter, TooManyRequestsError } from "./auth/limits.ts";
 import {
   buildAxiom03Document,
   compareAxiom03Releases,
@@ -59,6 +60,7 @@ import {
   probeOpenShellRuntime,
   readBoundedUploadBytes,
   readSandboxSlice,
+  runInviteImport,
 } from "./openshell/service.ts";
 import { discoverOpenCodeGoModels } from "./relay/context-relay.ts";
 import { MissingVaultCredentialError } from "./relay/flue-runner.ts";
@@ -93,6 +95,7 @@ function mapErrorStatus(err: unknown, code?: string | number): { status: number;
   }
   if (
     err instanceof AuthConflictError ||
+    err instanceof TooManyRequestsError ||
     err instanceof UnauthorizedError ||
     err instanceof ForbiddenError ||
     err instanceof PayloadTooLargeError ||
@@ -256,6 +259,13 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+// The per-client window of each pre-auth endpoint, by exact path.
+const PRE_AUTH_LIMITS = new Map<string, FixedWindowLimiter>([
+  ["/api/auth/login", clientLimits.login],
+  ["/api/auth/register", clientLimits.register],
+  ["/api/auth/invite", clientLimits.invite],
+]);
+
 export const app = new Elysia({ name: "aeion-spec-api" })
   .use(
     cors({
@@ -279,7 +289,15 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   .onError(({ code, error, set }) => {
     const mapped = mapErrorStatus(error, code);
     set.status = mapped.status;
+    if (error instanceof TooManyRequestsError) set.headers["retry-after"] = String(error.retryAfterSeconds);
     return { error: mapped.message };
+  })
+  // Pre-auth windows count every request before its body is read or validated, so an invalid body counts too.
+  .onRequest(({ request, server }) => {
+    if (request.method !== "POST") return;
+    // The router also matches a path with a trailing slash.
+    const limiter = PRE_AUTH_LIMITS.get(new URL(request.url).pathname.replace(/\/+$/, ""));
+    limiter?.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
   })
   // Health & System Capabilities
   .get("/api/health", async () => {
@@ -316,8 +334,10 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   )
   .post(
     "/api/auth/login",
-    async ({ body, set }) => {
-      const res = await loginUser(body);
+    async ({ body, request, server, set }) => {
+      // The same key the request window was counted under, for the login backoff.
+      const clientKey = clientKeyFor(request.headers, server?.requestIP(request)?.address);
+      const res = await loginUser(body, clientKey);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
         7 * 24 * 60 * 60,
@@ -478,23 +498,27 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       set.status = 413;
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
-    const form = await request.formData();
-    const file = form.get("archive");
-    if (!(file instanceof Blob)) {
-      set.status = 400;
-      return { error: "Missing 'archive' (.zip or .tar.gz) multipart field." };
-    }
-    const bytes = await readBoundedUploadBytes(file);
-    const filename = file instanceof File ? file.name : "source.zip";
-    const summary = await ingestUploadedArchive({
-      projectId: project.id,
-      sessionMode: ctx.user.mode,
-      ownerSessionId: ctx.session.id,
-      filename,
-      archiveBytes: bytes,
-    });
-    StoreRepository.updateProjectOpenShell(ctx.db, project.id, summary);
-    return { summary };
+    const importArchive = async () => {
+      const form = await request.formData();
+      const file = form.get("archive");
+      if (!(file instanceof Blob)) {
+        set.status = 400;
+        return { error: "Missing 'archive' (.zip or .tar.gz) multipart field." };
+      }
+      const bytes = await readBoundedUploadBytes(file);
+      const filename = file instanceof File ? file.name : "source.zip";
+      const summary = await ingestUploadedArchive({
+        projectId: project.id,
+        sessionMode: ctx.user.mode,
+        ownerSessionId: ctx.session.id,
+        filename,
+        archiveBytes: bytes,
+      });
+      StoreRepository.updateProjectOpenShell(ctx.db, project.id, summary);
+      return { summary };
+    };
+    // An invite import takes the import gate before the body is read and holds it until the result is kept.
+    return ctx.user.mode === "invite" ? runInviteImport(ctx.session.id, importArchive) : importArchive();
   })
   .get("/api/projects/:projectId/source/files", ({ request, params, set }) => {
     const ctx = requireAuthContext(request.headers);

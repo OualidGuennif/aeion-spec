@@ -6,6 +6,16 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+- Bounded the pre-auth endpoints with per-client rate limits counted before the body is parsed
+  (`429` + `Retry-After`), a login backoff per client and email, a 50-workspace invite cap and a
+  concurrency limit on password hashing (`app/packages/server/src/auth/limits.ts`). Invite imports run
+  one at a time (four waiting, one per session) under a 40 MiB output cap enforced by the helper and on
+  its stdout (`413`) and a 256 MiB kernel memory cap on the helper, with bounded archive metadata; kept
+  invite snapshots share a 512 MiB budget enforced at keep time, net of the replaced snapshot, which
+  stays until its replacement is kept. The API bounds request bodies at 106 MiB. Forwarded addresses
+  count only behind `AEION_TRUSTED_PROXY_HOPS` configured proxies, and the API warns once at startup
+  when that is 0.
+
 ## [0.2.4] - 2026-11-18
 
 - Replaced Next.js `rewrites()` with streaming Node.js route handlers (`/api/[...path]`, `/v1/[...path]`)
