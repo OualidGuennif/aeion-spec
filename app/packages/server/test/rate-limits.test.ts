@@ -1,6 +1,7 @@
 // Spec: knowledge/components/aeion-engine.md
 // The bounds on pre-auth endpoints: per-client windows counted before the body is parsed, the invite
-// cap, the login backoff, the hashing gate, the invite import gate and the kept-snapshot budget.
+// cap, the login backoff, the hashing gate, the invite import gate, the invite upload body read and the
+// kept-snapshot budget.
 
 process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
@@ -32,9 +33,13 @@ import {
   inviteSnapshotBytes,
   keepInviteSnapshot,
   listSandboxFiles,
+  parseHelperResult,
   PayloadTooLargeError,
   readHelperOutput,
+  readUploadFormWithin,
+  RequestTimeoutError,
   runInviteImport,
+  setInviteUploadDeadlineForTests,
 } from "../src/openshell/service.ts";
 
 const PYTHON_BIN = resolve(import.meta.dir, "../../../../.venv/bin/python");
@@ -542,14 +547,36 @@ describe("Invite snapshot budget at keep time", () => {
     expect(inviteSnapshotBytes()).toBe(usedBase);
   });
 
+  test("kept paths and contents count at their in-memory size, not their UTF-8 size", () => {
+    const usedBase = inviteSnapshotBytes();
+    const owner = `inv_sess_width_${crypto.randomUUID()}`;
+    const keptBytes = (files: Record<string, string>) => {
+      keepInviteSnapshot("proj_width", entryFor(owner, files));
+      return inviteSnapshotBytes() - usedBase;
+    };
+    try {
+      // ASCII: 1 byte per character.
+      expect(keptBytes({ "a.txt": "x".repeat(100) })).toBe(5 + 100);
+      // Latin-1 accents stay 1 byte per character, though each is 2 bytes of UTF-8.
+      expect(keptBytes({ "é.txt": "é".repeat(100) })).toBe(5 + 100);
+      // One character above U+00FF makes the whole string 2 bytes per code unit.
+      expect(keptBytes({ "a.txt": `${"x".repeat(99)}€` })).toBe(5 + 2 * 100);
+      // An astral character is two code units; a wide path counts on its own.
+      expect(keptBytes({ "€.txt": `${"x".repeat(98)}😀` })).toBe(2 * 5 + 2 * 100);
+    } finally {
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+  });
+
   test("replacement, logout and expiry release the kept bytes", async () => {
     const usedBase = inviteSnapshotBytes();
-    // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100; UTF-8 bytes, not characters.
+    // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100.
     const owner = `inv_sess_release_${crypto.randomUUID()}`;
     keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "x".repeat(95) }));
     expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "é".repeat(72) + "x" }));
-    expect(inviteSnapshotBytes()).toBe(usedBase + 150);
+    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "€".repeat(72) + "x" }));
+    expect(inviteSnapshotBytes()).toBe(usedBase + 5 + 2 * 73);
     clearInviteSandboxes(owner);
     expect(inviteSnapshotBytes()).toBe(usedBase);
 
@@ -581,9 +608,15 @@ describe("Invite snapshot budget at keep time", () => {
 });
 
 describe("Invite upload route", () => {
-  async function send(path: string, u: { session: string; csrf: string }, init: { method?: string; body?: BodyInit; json?: unknown } = {}) {
+  type InviteUser = { session: string; csrf: string };
+  async function send(
+    path: string,
+    u: InviteUser,
+    init: { method?: string; body?: BodyInit; json?: unknown; contentType?: string } = {},
+  ) {
     const headers = new Headers({ "x-aeion-session": u.session, "x-aeion": "1", "x-csrf-token": u.csrf });
     if (init.json !== undefined) headers.set("content-type", "application/json");
+    if (init.contentType) headers.set("content-type", init.contentType);
     const res = await app.handle(
       new Request(`http://127.0.0.1${path}`, {
         method: init.method ?? "GET",
@@ -594,30 +627,46 @@ describe("Invite upload route", () => {
     return { status: res.status, json: (await res.json().catch(() => null)) as Record<string, any> | null };
   }
 
-  test("a request that fails before a result is kept leaves the previous snapshot and summary unchanged", async () => {
+  async function inviteUser(): Promise<InviteUser> {
     const inv = await post("/api/auth/invite");
-    const u = { session: inv.json!.sessionToken as string, csrf: inv.json!.user.csrfToken as string };
+    return { session: inv.json!.sessionToken as string, csrf: inv.json!.user.csrfToken as string };
+  }
+
+  async function createProject(u: InviteUser, name: string): Promise<string> {
+    const created = await send("/api/projects", u, {
+      method: "POST",
+      json: { name, sourceKind: "empty", releaseVersion: "0.1.0" },
+    });
+    expect(created.status).toBe(200);
+    return created.json!.project.id as string;
+  }
+
+  // A one-file zip, written by Python so the test needs no zip library.
+  function writeZip(dir: string): string {
+    const zipPath = join(dir, "src.zip");
+    const made = Bun.spawnSync([
+      PYTHON_BIN,
+      "-c",
+      `import zipfile\nwith zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:\n    z.writestr("src/a.ts", "export const a = 1;\\n")\n`,
+    ]);
+    expect(made.exitCode).toBe(0);
+    return zipPath;
+  }
+
+  async function archiveForm(zipPath: string): Promise<FormData> {
+    const form = new FormData();
+    form.set("archive", new File([await Bun.file(zipPath).arrayBuffer()], "src.zip"));
+    return form;
+  }
+
+  test("a request that fails before a result is kept leaves the previous snapshot and summary unchanged", async () => {
+    const u = await inviteUser();
     const tmp = mkdtempSync(join(tmpdir(), "aeion-gate-zip-"));
     try {
-      const created = await send("/api/projects", u, {
-        method: "POST",
-        json: { name: "Gate Upload", sourceKind: "empty", releaseVersion: "0.1.0" },
-      });
-      expect(created.status).toBe(200);
-      const projectId = created.json!.project.id as string;
-      const zipPath = join(tmp, "src.zip");
-      const made = Bun.spawnSync([
-        PYTHON_BIN,
-        "-c",
-        `import zipfile\nwith zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:\n    z.writestr("src/a.ts", "export const a = 1;\\n")\n`,
-      ]);
-      expect(made.exitCode).toBe(0);
+      const projectId = await createProject(u, "Gate Upload");
+      const zipPath = writeZip(tmp);
       const upload = (form: FormData) => send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: form });
-      const validForm = async () => {
-        const form = new FormData();
-        form.set("archive", new File([await Bun.file(zipPath).arrayBuffer()], "src.zip"));
-        return form;
-      };
+      const validForm = () => archiveForm(zipPath);
 
       expect((await upload(await validForm())).status).toBe(200);
       const kept = await send(`/api/projects/${projectId}/source/files`, u);
@@ -646,6 +695,145 @@ describe("Invite upload route", () => {
       await post("/api/auth/logout", { session: u.session });
     }
   }, 60_000);
+
+  // The route's 120 s deadline is shortened through its one setting; the gate and the helper stay real.
+  test("a body that never finishes is a 408 at its deadline, keeps nothing and lets the queued import run", async () => {
+    const DEADLINE_MS = 300;
+    setInviteUploadDeadlineForTests(DEADLINE_MS);
+    const a = await inviteUser();
+    const b = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-stall-zip-"));
+    try {
+      const projectA = await createProject(a, "Stalled Upload");
+      const projectB = await createProject(b, "Queued Upload");
+      const zipPath = writeZip(tmp);
+      const usedBase = inviteSnapshotBytes();
+      expect((await send(`/api/projects/${projectA}/source/upload`, a, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+      const kept = await send(`/api/projects/${projectA}/source/files`, a);
+      const oneSnapshot = inviteSnapshotBytes() - usedBase;
+      expect(oneSnapshot).toBeGreaterThan(0);
+
+      // A body that starts, then never sends another byte nor ends.
+      let cancelled = false;
+      const stalled = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('--zz\r\nContent-Disposition: form-data; name="archive"; filename="src.zip"\r\n\r\nPK'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const finished: string[] = [];
+      const startedAt = performance.now();
+      const stalledRun = send(`/api/projects/${projectA}/source/upload`, a, {
+        method: "POST",
+        body: stalled,
+        contentType: "multipart/form-data; boundary=zz",
+      }).then((res) => {
+        finished.push("stalled");
+        return res;
+      });
+      // Let the stalled upload take the one slot before the next one queues behind it.
+      await Bun.sleep(50);
+      const queuedRun = send(`/api/projects/${projectB}/source/upload`, b, { method: "POST", body: await archiveForm(zipPath) }).then(
+        (res) => {
+          finished.push("queued");
+          return res;
+        },
+      );
+
+      const stalledRes = await stalledRun;
+      expect(stalledRes.status).toBe(408);
+      expect(stalledRes.json!.error).toContain("did not finish within 0.3 s; nothing was kept");
+      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(DEADLINE_MS - 5);
+      expect(cancelled).toBe(true);
+
+      // The queued import ran only once the stalled one let go of the slot.
+      expect((await queuedRun).status).toBe(200);
+      expect(finished).toEqual(["stalled", "queued"]);
+
+      // The stalled upload kept nothing: A's snapshot and summary are as they were, and the budget holds
+      // exactly A's snapshot and B's identical one.
+      const after = await send(`/api/projects/${projectA}/source/files`, a);
+      expect(after.json!.files).toEqual(["src/a.ts"]);
+      expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
+      expect(inviteSnapshotBytes()).toBe(usedBase + 2 * oneSnapshot);
+
+      // The stalled session's mark is gone: its next upload runs.
+      expect((await send(`/api/projects/${projectA}/source/upload`, a, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+    } finally {
+      setInviteUploadDeadlineForTests();
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: a.session });
+      await post("/api/auth/logout", { session: b.session });
+    }
+  }, 60_000);
+});
+
+describe("Bounded upload body read", () => {
+  const MIB = 1024 * 1024;
+  const requestOf = (body: ReadableStream<Uint8Array> | FormData | string, contentType?: string) =>
+    new Request("http://127.0.0.1/upload", {
+      method: "POST",
+      body,
+      ...(contentType ? { headers: { "content-type": contentType } } : {}),
+    });
+
+  test("a body that never ends is cancelled at the deadline and is a 408", async () => {
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("--zz\r\n"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const startedAt = performance.now();
+    const read = readUploadFormWithin(requestOf(endless, "multipart/form-data; boundary=zz"), 100);
+    await expect(read).rejects.toBeInstanceOf(RequestTimeoutError);
+    await expect(read).rejects.toMatchObject({ status: 408 });
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(95);
+    expect(cancelled).toBe(true);
+  });
+
+  test("a body that ends in time parses as before", async () => {
+    const form = new FormData();
+    form.set("archive", new File([new Uint8Array(4096).fill(7)], "src.zip"));
+    form.set("note", "kept");
+    const parsed = await readUploadFormWithin(requestOf(form), 5_000);
+    const file = parsed.get("archive") as File;
+    expect(file.name).toBe("src.zip");
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array(4096).fill(7));
+    expect(parsed.get("note")).toBe("kept");
+  });
+
+  test("a body past the cap is cancelled and is a 413, the server's 106 MiB cap by default", async () => {
+    let cancelled = false;
+    let sent = 0;
+    // An endless producer: only the cap ends the read.
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += MIB;
+        controller.enqueue(new Uint8Array(MIB));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const read = readUploadFormWithin(requestOf(endless, "multipart/form-data; boundary=zz"), 30_000);
+    await expect(read).rejects.toBeInstanceOf(PayloadTooLargeError);
+    await expect(read).rejects.toThrow("106 MiB");
+    expect(cancelled).toBe(true);
+    // The read stopped at the first chunk past the cap, give or take what the stream had queued.
+    expect(sent).toBeLessThanOrEqual(110 * MIB);
+  });
+
+  test("a body that is not multipart is a plain 400 error, not a server fault", async () => {
+    const read = readUploadFormWithin(requestOf("not a form", "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("not valid multipart form data");
+    await expect(read).rejects.not.toBeInstanceOf(TypeError);
+  });
 });
 
 describe("Bounded helper output", () => {
@@ -687,5 +875,36 @@ describe("Bounded helper output", () => {
     await expect(read).rejects.toBeInstanceOf(PayloadTooLargeError);
     expect(overflows).toBe(1);
     expect(cancelled).toBe(true);
+  });
+
+  // A plain Error is answered 400 like every other helper failure; a parse error must not leak through.
+  function failureOf(stdout: string, code: number): Error {
+    try {
+      parseHelperResult(stdout, code);
+    } catch (err) {
+      return err as Error;
+    }
+    throw new Error("expected a helper failure");
+  }
+
+  test("a failed helper's result cut short, then its error line, gives that error", () => {
+    const err = failureOf('{"files": {"src/a.ts": "export const a\n{"error": "MemoryError: the import exceeds the memory limit of this run."}', 1);
+    expect(err.constructor).toBe(Error);
+    expect(err.message).toBe("MemoryError: the import exceeds the memory limit of this run.");
+  });
+
+  test("a failed helper whose output does not parse at all is a short, plain helper failure", () => {
+    for (const stdout of ['{"files": {"src/a.ts": "export const a', '{"files": {}}\nTraceback (most recent call last)', '{"files": {}}']) {
+      const err = failureOf(stdout, 1);
+      expect(err.constructor).toBe(Error);
+      expect(err.message).toBe("OpenShell helper failed (1); its result could not be read.");
+      expect(err.message).not.toContain("src/a.ts");
+    }
+  });
+
+  test("a successful helper's result and a failed helper's lone error line read as before", () => {
+    expect(parseHelperResult<{ fileCount: number }>('{"fileCount": 2}', 0)).toEqual({ fileCount: 2 });
+    expect(failureOf('\n{"error": "ValueError: bad archive"}', 1).message).toBe("ValueError: bad archive");
+    expect(failureOf('{"error": "ValueError: bad archive"}', 0).message).toBe("ValueError: bad archive");
   });
 });

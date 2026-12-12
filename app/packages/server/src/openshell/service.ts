@@ -65,10 +65,19 @@ export function inviteSnapshotBytes(): number {
   return inviteSnapshotBytesUsed;
 }
 
+// JavaScriptCore keeps a string at 1 byte per character only when none is above U+00FF, otherwise at 2
+// bytes per UTF-16 code unit: one such character doubles the whole string.
+const ABOVE_LATIN1 = /[^\u0000-\u00ff]/;
+
+function inMemoryBytes(text: string): number {
+  return ABOVE_LATIN1.test(text) ? 2 * text.length : text.length;
+}
+
+// Counted at their in-memory size, not their UTF-8 size, so the budget bounds the RAM they take.
 function snapshotBytes(files: Record<string, string>): number {
   let total = 0;
   for (const [path, text] of Object.entries(files)) {
-    total += Buffer.byteLength(path, "utf8") + Buffer.byteLength(text, "utf8");
+    total += inMemoryBytes(path) + inMemoryBytes(text);
   }
   return total;
 }
@@ -90,12 +99,14 @@ const MAX_HELPER_STDERR_BYTES = 1 * MIB;
 // The data segment of an invite import's helper, set by the kernel (RLIMIT_DATA); a git clone inherits it.
 export const MAX_INVITE_HELPER_MEMORY_BYTES = 256 * MIB;
 
-// The RAM of one invite import, and the gate below runs one at a time: the request body (<= 106 MiB,
-// bounded by the server), the parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB,
-// kernel-enforced); its stdout read by the server (<= 40 MiB, briefly twice while joined), then the
-// decoded text and the parsed files (at most 2 bytes per character each, <= 80 MiB each). Their sum,
-// about 0.8 GiB, bounds the import in flight before garbage collection; the budget above bounds only
-// kept snapshots, so invite RAM stays within about 1.3 GiB in all.
+// The RAM of one invite import, and the gate below runs one at a time: the request body as the form
+// parser buffers it (<= 106 MiB, read through readUploadFormWithin, never copied a second time), the
+// parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB, kernel-enforced); its stdout
+// read by the server (<= 40 MiB, briefly twice while joined), then the decoded text and the parsed files
+// (at most 2 bytes per character each, <= 80 MiB each). Their sum, about 0.8 GiB, bounds the import in
+// flight before garbage collection. A queued upload's body is not read until its turn: Bun holds it
+// back from the client (backpressure), so the four waiting add no body bytes. With the 512 MiB budget
+// of kept snapshots, invite RAM stays within about 1.3 GiB in all.
 const inviteImportGate = new ConcurrencyGate(1, 4);
 // Invite sessions with an import queued or running: one each, so that one session cannot fill the queue.
 const inviteImportSessions = new Set<string>();
@@ -213,11 +224,34 @@ async function runPythonScript<T>(
   if (code !== 0 && !stdout.trim()) {
     throw new Error(`OpenShell helper failed (${code}): ${stderr}`);
   }
-  const parsed = JSON.parse(stdout) as T & { error?: string };
+  return parseHelperResult<T>(stdout, code);
+}
+
+/**
+ * Reads a helper's stdout. A failed helper may have stopped part-way through its result: its own error
+ * line then follows on a line of its own, and anything else becomes a plain helper failure, never a
+ * JSON parse error carrying the output.
+ */
+export function parseHelperResult<T>(stdout: string, code: number): T {
+  const parsed = (code === 0 ? JSON.parse(stdout) : parseFailedHelperOutput(stdout, code)) as T & { error?: string };
   if (parsed && typeof parsed === "object" && "error" in parsed && parsed.error) {
     throw new Error(parsed.error);
   }
   return parsed;
+}
+
+function parseFailedHelperOutput(stdout: string, code: number): unknown {
+  const failed = new Error(`OpenShell helper failed (${code}); its result could not be read.`);
+  for (const text of [stdout, stdout.slice(stdout.lastIndexOf("\n") + 1)]) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      // A failed helper's only usable answer is its error line.
+      if (parsed && typeof parsed === "object" && typeof parsed.error === "string") return parsed;
+    } catch {
+      // Not JSON: the next candidate, then the plain failure.
+    }
+  }
+  throw failed;
 }
 
 // The runtime does not change between requests; probing spawns Python, so reuse a recent answer.
@@ -264,6 +298,83 @@ export async function readBoundedUploadBytes(
     reader.releaseLock();
   }
   return total === out.byteLength ? out : out.subarray(0, total);
+}
+
+// The most the upload route reads of a body: the 100 MiB archive, its multipart framing and slack. The
+// server's maxRequestBodySize says the same, but does not apply to a request handed to app.handle.
+export const MAX_UPLOAD_BODY_BYTES = 106 * MIB;
+// An invite upload holds the one import slot while its body arrives, so the whole read has a deadline.
+export const INVITE_UPLOAD_BODY_DEADLINE_MS = 120_000;
+let inviteUploadBodyDeadlineMs = INVITE_UPLOAD_BODY_DEADLINE_MS;
+
+/** Sets the deadline readUploadFormWithin uses by default; no argument restores 120 s. */
+export function setInviteUploadDeadlineForTests(ms = INVITE_UPLOAD_BODY_DEADLINE_MS): void {
+  inviteUploadBodyDeadlineMs = ms;
+}
+
+/**
+ * Parses a multipart upload whose body must arrive within `ms` and stay within `maxBytes`. The body
+ * passes through to the form parser without a copy of its own; past either bound the source is
+ * cancelled, so nothing more is read, and the read fails with a 408 or a 413. A body that is not valid
+ * multipart is a plain error (400).
+ */
+export async function readUploadFormWithin(
+  request: Request,
+  ms = inviteUploadBodyDeadlineMs,
+  maxBytes = MAX_UPLOAD_BODY_BYTES,
+): Promise<FormData> {
+  if (!request.body) throw new Error("Missing multipart upload body.");
+  const reader = request.body.getReader();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let failure: Error | null = null;
+  let complete = false;
+  // The first bound passed wins; the parser then sees an errored stream and the source is cancelled. A
+  // body read in full is not failed afterwards, while the parser finishes.
+  const stop = (err: Error) => {
+    if (failure || complete) return;
+    failure = err;
+    controller.error(err);
+    reader.cancel(err.message).catch(() => undefined);
+  };
+  let total = 0;
+  const bounded = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+    async pull(c) {
+      const { done, value } = await reader.read();
+      // A read that ends because the source was cancelled is not a finished body.
+      if (failure) return;
+      if (done) {
+        complete = true;
+        c.close();
+        return;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        stop(new PayloadTooLargeError(`Upload exceeds the ${maxBytes / MIB} MiB body limit; nothing was kept.`));
+        return;
+      }
+      c.enqueue(value);
+    },
+    cancel(reason) {
+      reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  const deadline = setTimeout(
+    () => stop(new RequestTimeoutError(`Upload did not finish within ${ms / 1000} s; nothing was kept.`)),
+    ms,
+  );
+  try {
+    const contentType = request.headers.get("content-type") ?? "";
+    return await new Response(bounded, { headers: { "content-type": contentType } }).formData();
+  } catch (err) {
+    if (failure) throw failure;
+    // The parser's own error is a TypeError, which would read as a server fault.
+    throw new Error("Upload body is not valid multipart form data.", { cause: err });
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 // Payload limits for one helper run: invite imports are capped, authenticated imports are not.
@@ -525,4 +636,8 @@ export function searchSandboxFiles(
 
 export class PayloadTooLargeError extends Error {
   readonly status = 413;
+}
+
+export class RequestTimeoutError extends Error {
+  readonly status = 408;
 }

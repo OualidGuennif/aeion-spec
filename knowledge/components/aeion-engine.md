@@ -35,7 +35,7 @@ sources:
   - resource: ../../app/packages/server/test/review-fixes.test.ts
     title: "Review fixes: fail-closed review, card gates, seal, slug and vault purpose tests"
   - resource: ../../app/packages/server/test/rate-limits.test.ts
-    title: "Pre-auth limits, invite cap, login backoff, hashing gate and snapshot budget tests"
+    title: "Pre-auth limits, invite cap, login backoff, hashing gate, upload deadline and snapshot budget tests"
   - resource: ../../app/tests/test_platform_python.py
     title: "Python quarantine & AxiomSpec 0.3 contract tests"
 ---
@@ -72,13 +72,16 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
   in-memory projects, vault secrets, and interviews cleanly on logout or TTL expiry.
 - The pre-auth endpoints are bounded. Per client key (best effort): login 10/min, register 5 per
   15 min, invite 5 per 10 min, counted in an `onRequest` hook on the exact path (a trailing slash
-  included) before the body is parsed or validated, so a request with an invalid body counts too. At most 50 invite workspaces live at once. Every Argon2id hash or verify
-  runs through one gate (4 at once, 32 queued). Login attempts are reserved per client key and submitted
-  email, known or not, before any hashing: after 5 consecutive failures that pair is locked for 1 min,
+  included) before the body is parsed or validated, so a request with an invalid body counts too. At
+  most 50 invite workspaces live at once. Every Argon2id hash or verify runs through one gate
+  (4 at once, 32 queued). Login attempts are reserved per client key and submitted email, known or
+  not, before any hashing: after 5 consecutive failures that pair is locked for 1 min,
   doubling up to 15 min; attempts in flight count against those left, only a wrong password counts, a
   lock is never extended while active, and a success clears the record. Each refusal is a 429 with
   `Retry-After`, and every limiter map holds at most 10,000 keys. The hard bounds (invite cap, hashing
-  gate, invite import gate, snapshot budget) do not depend on client identity.
+  gate, invite import gate, invite upload body deadline, snapshot budget) do not depend on client
+  identity; the import gate, the 120 s body deadline (408) and the budget are owned by
+  [OpenShell](openshell.md).
 - The client key is the socket peer. `AEION_TRUSTED_PROXY_HOPS` (a non-negative integer, default 0;
   anything invalid is 0) counts the reverse proxies in front of Next that append to `X-Forwarded-For`;
   Next itself never appends. Only when it is above 0 and the peer is loopback is the entry at
@@ -123,7 +126,8 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (54 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (63 tests, including `review-fixes.test.ts`
+  and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope

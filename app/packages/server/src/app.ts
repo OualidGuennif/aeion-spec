@@ -60,6 +60,8 @@ import {
   probeOpenShellRuntime,
   readBoundedUploadBytes,
   readSandboxSlice,
+  readUploadFormWithin,
+  RequestTimeoutError,
   runInviteImport,
 } from "./openshell/service.ts";
 import { discoverOpenCodeGoModels } from "./relay/context-relay.ts";
@@ -99,6 +101,7 @@ function mapErrorStatus(err: unknown, code?: string | number): { status: number;
     err instanceof UnauthorizedError ||
     err instanceof ForbiddenError ||
     err instanceof PayloadTooLargeError ||
+    err instanceof RequestTimeoutError ||
     err instanceof MissingVaultCredentialError ||
     err instanceof WorkflowGateError ||
     err instanceof ReleaseNotActiveError ||
@@ -499,7 +502,9 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
     const importArchive = async () => {
-      const form = await request.formData();
+      // An invite upload reads its body while holding the one import slot: within a deadline, so a body
+      // that keeps arriving cannot hold every other invite import back.
+      const form = ctx.user.mode === "invite" ? await readUploadFormWithin(request) : await request.formData();
       const file = form.get("archive");
       if (!(file instanceof Blob)) {
         set.status = 400;

@@ -73,6 +73,10 @@ files in RAM only; registered projects get read-only (`0444`) files under
   child inherits it. A value that is not a positive integer, or a cap that cannot be set, fails the
   run; a `MemoryError` ends in the usual `{"error": ...}` line with exit 1. Authenticated imports
   send `null`, no cap.
+- A failed helper writes its error line on a line of its own, since a result cut short may already be
+  on stdout. When a helper exits non-zero and its stdout does not parse, the server reads that last
+  line's error, or else fails with a short `OpenShell helper failed (code)` message (400), never a
+  JSON parse error or the raw output.
 - The helper's metadata stays small: rejected entries are recorded only while fewer than 100 are held,
   each cut to 300 characters; a tar walk drops each member once read instead of caching them all and
   stops at the file cap; a zip whose end-of-central-directory record (classic or ZIP64) declares more
@@ -82,19 +86,46 @@ files in RAM only; registered projects get read-only (`0444`) files under
   is refused with 429, and the slot and the session mark are released however the import ends. The
   upload route takes the slot before it reads the body and holds it through validation, quarantine
   and keep; a GitHub import takes it itself, and the shared archive ingest never takes it.
+- An invite upload reads its body, inside the slot, under one overall deadline of 120 s
+  (`INVITE_UPLOAD_BODY_DEADLINE_MS`), so a body that keeps arriving slowly cannot hold the slot and
+  every other invite import with it. Past the deadline the body is cancelled, so nothing more is read,
+  the answer is 408 (`Upload did not finish within 120 s; nothing was kept.`) and the slot is
+  released; the project's previous snapshot and stored summary stay as they were. The body passes
+  straight to the form parser through `readUploadFormWithin`, which also cancels it past 106 MiB with
+  a 413 (a bound that holds through `app.handle`, where `maxRequestBodySize` does not apply) and
+  answers 400 to a body that is not valid multipart. Authenticated uploads read their body as before.
 - The API bounds every request body at 106 MiB itself (`maxRequestBodySize`), since a streamed body
   through the web proxy carries no `content-length`; the proxy forwards at most 105 MiB.
-- One invite import in flight holds at most: the body (106 MiB), the parsed file and its byte copy
-  (100 MiB each), the helper (256 MiB), its stdout (40 MiB, briefly twice while joined), then the
-  decoded text and the parsed files (80 MiB each, 2 bytes per character): about 0.8 GiB before
-  garbage collection.
-- All kept invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
-  contents), checked when a result is kept, net of the project's snapshot it replaces: a smaller
+- One invite import in flight holds at most: the body as the form parser buffers it (106 MiB, no
+  second copy), the parsed file and its byte copy (100 MiB each), the helper (256 MiB), its stdout
+  (40 MiB, briefly twice while joined), then the decoded text and the parsed files (80 MiB each,
+  2 bytes per character): about 0.8 GiB before garbage collection.
+- A queued upload's body is not buffered while it waits for the slot: Bun reads a body only as the
+  handler reads it and holds the client back meanwhile (backpressure). Measured with Bun 1.4.4, a
+  100 MiB upload to a handler that waits 5 s before reading raised the server's RSS by about 5 MiB
+  during the wait, through `Bun.serve` and through an Elysia route alike, and by about 100 MiB only
+  once parsed. The four waiting imports therefore add no body bytes to the bound above.
+- All kept invite snapshots together stay within a 512 MiB budget, counted at their in-memory size:
+  each kept path and content string counts 1 byte per character when none of its characters is above
+  U+00FF (JavaScriptCore stores it as Latin-1), and 2 bytes per UTF-16 code unit otherwise, since one
+  such character makes the engine store the whole string at that width. User-visible sizes (summary
+  fields, file listings) are unchanged. The budget is checked when a result is kept, net of the
+  project's snapshot it replaces: a smaller
   re-import is kept even when the budget is nearly full, and a result past it is refused with 429,
   nothing is kept and the previous snapshot stays. A previous snapshot is never released ahead of
   time, so a failed import leaves the project's snapshot and stored summary as they were.
   Replacement, logout and expiry release the kept bytes. The budget bounds kept snapshots only: with
-  the import in flight, invite RAM stays within about 1.3 GiB.
+  the one import in flight (about 0.8 GiB) and nothing held for the queued ones, invite RAM stays
+  within about 1.3 GiB in all.
+- What a GitHub invite import handles under the 256 MiB memory cap: the shallow clone is not the limit.
+  Measured with the invite payload, `aeion-spec` (4.7 MiB pack, 1,707 files, 2 s), `pallets/flask`
+  (0.8 MiB, 236 files, 1 s), `rails/rails` (12.4 MiB, 5,050 files, 5 s), `django/django` (12.0 MiB,
+  7,109 files, 5 s) and `facebook/react` (11.0 MiB, 7,324 files, 5 s) were kept, with a peak helper
+  RSS of 26 to 81 MiB; `golang/go` (38.7 MiB pack, 16,795 files) and `microsoft/TypeScript`
+  (39.6 MiB, 70,172 files) cloned within the cap (peak 69 and 99 MiB) and were then refused by the
+  39 MiB output share. The output share is the working limit, at about 60 MB of checked-out source:
+  django and react (61 MB each) already use 38.3 to 38.6 MiB of it. Larger sources need a signed-in
+  import.
 
 ## Determinism
 
