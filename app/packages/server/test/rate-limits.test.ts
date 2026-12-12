@@ -1,12 +1,15 @@
 // Spec: knowledge/components/aeion-engine.md
-// The bounds on pre-auth endpoints: per-client windows, the invite cap, the login backoff,
-// the hashing gate and the invite snapshot budget with its import reservations.
+// The bounds on pre-auth endpoints: per-client windows counted before the body is parsed, the invite
+// cap, the login backoff, the hashing gate, the invite import gate and the kept-snapshot budget.
 
 process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
 process.env.AEION_SKIP_GITHUB_API = "1";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { OpenShellScanSummary } from "@aeion-spec/shared";
 import { app } from "../src/app.ts";
 import {
@@ -21,23 +24,20 @@ import {
   trustedProxyHopsNotice,
 } from "../src/auth/limits.ts";
 import { loginUser, UnauthorizedError } from "../src/auth/service.ts";
-import { createInviteWorkspace, getInviteCount, MAX_ACTIVE_INVITES } from "../src/db/repository.ts";
+import { createInviteWorkspace, getInviteCount, MAX_ACTIVE_INVITES, StoreRepository } from "../src/db/repository.ts";
 import {
   clearInviteSandboxes,
   ingestGithubSource,
-  ingestUploadedArchive,
-  INVITE_IMPORT_PEAK_BYTES,
   INVITE_SNAPSHOT_BUDGET_BYTES,
-  inviteImportBytesReservedNow,
   inviteSnapshotBytes,
   keepInviteSnapshot,
   listSandboxFiles,
-  MAX_INVITE_IMPORT_OUTPUT_BYTES,
   PayloadTooLargeError,
   readHelperOutput,
-  releaseInviteImport,
-  reserveInviteImport,
+  runInviteImport,
 } from "../src/openshell/service.ts";
+
+const PYTHON_BIN = resolve(import.meta.dir, "../../../../.venv/bin/python");
 
 let nowMs = 1_800_000_000_000;
 
@@ -65,6 +65,14 @@ async function post(path: string, opts: { body?: unknown; session?: string } = {
   );
   const json = (await res.json().catch(() => null)) as Record<string, any> | null;
   return { status: res.status, json, retryAfter: res.headers.get("retry-after") };
+}
+
+// A POST with a raw body, sent as JSON whatever it holds.
+async function postRaw(path: string, body: string) {
+  const res = await app.handle(
+    new Request(`http://localhost${path}`, { method: "POST", headers: { "content-type": "application/json" }, body }),
+  );
+  return { status: res.status, retryAfter: res.headers.get("retry-after") };
 }
 
 async function registerViaApi(tag: string) {
@@ -105,6 +113,46 @@ describe("Per-client limits on pre-auth endpoints", () => {
     nowMs += 60_000;
     const again = await post("/api/auth/login", { body: { email: "burst-z@aeion.test", password: "wrong-passphrase-1" } });
     expect(again.status).toBe(401);
+  });
+
+  test("login requests with an unparsable or invalid body use the window; the next one is 429", async () => {
+    for (let i = 0; i < 10; i++) {
+      // A trailing slash reaches the same route and the same window.
+      const path = i === 9 ? "/api/auth/login/" : "/api/auth/login";
+      const res = i % 2 === 0 ? await postRaw(path, "{not json") : await post(path, { body: { email: 42 } });
+      expect([400, 422]).toContain(res.status);
+    }
+    const refused = await post("/api/auth/login", { body: { email: "valid@aeion.test", password: "wrong-passphrase-1" } });
+    expect(refused.status).toBe(429);
+    expect(refused.retryAfter).toBe("60");
+  });
+
+  test("register requests with an unparsable or invalid body use the window; the next one is 429", async () => {
+    for (let i = 0; i < 5; i++) {
+      const res = i % 2 === 0 ? await postRaw("/api/auth/register", "{not json") : await post("/api/auth/register", { body: {} });
+      expect([400, 422]).toContain(res.status);
+    }
+    const refused = await post("/api/auth/register", {
+      body: { email: `late-${crypto.randomUUID()}@aeion.test`, password: "strong-passphrase-2026!", displayName: "late" },
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.retryAfter).toBe("900");
+  });
+
+  test("invite requests are still limited per client", async () => {
+    const tokens: string[] = [];
+    try {
+      for (let i = 0; i < 5; i++) {
+        const res = await post("/api/auth/invite");
+        expect(res.status).toBe(200);
+        tokens.push(res.json!.sessionToken);
+      }
+      const refused = await post("/api/auth/invite");
+      expect(refused.status).toBe(429);
+      expect(refused.retryAfter).toBe("600");
+    } finally {
+      for (const token of tokens) await post("/api/auth/logout", { session: token });
+    }
   });
 
   test("forwarded addresses are ignored by default and from a peer that is not loopback", () => {
@@ -351,248 +399,253 @@ describe("Password hashing concurrency gate", () => {
   });
 });
 
-describe("Invite snapshot RAM budget", () => {
-  const garbage = new TextEncoder().encode("not an archive");
-
-  test("two reservations fill the budget and a third import is refused before any helper runs", async () => {
-    const reservedBase = inviteImportBytesReservedNow();
-    const first = reserveInviteImport("proj_reserve_first");
-    const second = reserveInviteImport("proj_reserve_second");
-    try {
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * INVITE_IMPORT_PEAK_BYTES);
-      expect(() => reserveInviteImport("proj_reserve_full")).toThrow(TooManyRequestsError);
-      // A 429 here means the refusal came first: a helper run would fail on these inputs in another way.
-      await expect(
-        ingestUploadedArchive({
-          projectId: "proj_reserve_full",
-          sessionMode: "invite",
-          ownerSessionId: "inv_sess_reserve_full",
-          filename: "full.zip",
-          archiveBytes: garbage,
-        }),
-      ).rejects.toBeInstanceOf(TooManyRequestsError);
-      await expect(
-        ingestGithubSource({
-          projectId: "proj_reserve_full",
-          sessionMode: "invite",
-          ownerSessionId: "inv_sess_reserve_full",
-          sourceKind: "github_public",
-          repoUrl: "https://github.com/example/example",
-        }),
-      ).rejects.toBeInstanceOf(TooManyRequestsError);
-    } finally {
-      releaseInviteImport(first);
-      releaseInviteImport(second);
-    }
-    // Releasing twice changes nothing.
-    releaseInviteImport(first);
-    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+// A promise the test settles by hand, standing in for an import's helper.
+function held<T = void>() {
+  let release!: (value: T) => void;
+  let fail!: (err: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    release = res;
+    fail = rej;
   });
+  return { promise, release, fail };
+}
 
-  test("a failing import releases its reservation", async () => {
-    const reservedBase = inviteImportBytesReservedNow();
-    const usedBase = inviteSnapshotBytes();
-    let failure: unknown = null;
-    try {
-      await ingestUploadedArchive({
-        projectId: "proj_reserve_fail",
+describe("Invite import gate", () => {
+  test("while one import runs, a second from the same session is refused at once", async () => {
+    const first = held();
+    const running = runInviteImport("sess_gate_same", () => first.promise);
+    let secondRan = false;
+    await expect(
+      runInviteImport("sess_gate_same", async () => {
+        secondRan = true;
+      }),
+    ).rejects.toBeInstanceOf(TooManyRequestsError);
+    expect(secondRan).toBe(false);
+    // A GitHub import of that session takes the same gate: refused before any helper runs.
+    await expect(
+      ingestGithubSource({
+        projectId: "proj_gate_same",
         sessionMode: "invite",
-        ownerSessionId: "inv_sess_reserve_missing",
-        filename: "broken.zip",
-        archiveBytes: garbage,
+        ownerSessionId: "sess_gate_same",
+        sourceKind: "github_public",
+        repoUrl: "https://github.com/example/example",
+      }),
+    ).rejects.toBeInstanceOf(TooManyRequestsError);
+    first.release();
+    await running;
+    expect(await runInviteImport("sess_gate_same", async () => "again")).toBe("again");
+  });
+
+  test("imports from other sessions run one at a time, four wait, and the next is refused", async () => {
+    const holds = Array.from({ length: 5 }, () => held());
+    const started: number[] = [];
+    const runs = holds.map((hold, i) =>
+      runInviteImport(`sess_gate_queue_${i}`, async () => {
+        started.push(i);
+        await hold.promise;
+        return i;
+      }),
+    );
+    await Bun.sleep(0);
+    expect(started).toEqual([0]);
+    await expect(runInviteImport("sess_gate_queue_5", async () => 5)).rejects.toBeInstanceOf(TooManyRequestsError);
+
+    // Each finished import hands its slot to the next waiter, never two at once.
+    for (let i = 0; i < 5; i++) {
+      holds[i]!.release();
+      await Bun.sleep(0);
+      expect(started).toEqual(Array.from({ length: Math.min(i + 2, 5) }, (_, k) => k));
+    }
+    expect(await Promise.all(runs)).toEqual([0, 1, 2, 3, 4]);
+    // The refused session was never marked: it may import now.
+    expect(await runInviteImport("sess_gate_queue_5", async () => 5)).toBe(5);
+  });
+
+  test("a throwing task releases both the slot and the session mark", async () => {
+    await expect(
+      runInviteImport("sess_gate_throw", async () => {
+        throw new Error("helper failed");
+      }),
+    ).rejects.toThrow("helper failed");
+    await expect(
+      runInviteImport("sess_gate_throw", () => {
+        throw new Error("failed before any await");
+      }),
+    ).rejects.toThrow("failed before any await");
+    const failing = held();
+    const run = runInviteImport("sess_gate_throw", () => failing.promise);
+    failing.fail(new Error("failed while held"));
+    await expect(run).rejects.toThrow("failed while held");
+
+    // A leaked slot would leave this import waiting instead of running at once.
+    let ran = false;
+    const next = runInviteImport("sess_gate_throw", async () => {
+      ran = true;
+    });
+    await Bun.sleep(0);
+    expect(ran).toBe(true);
+    await next;
+  });
+});
+
+describe("Invite snapshot budget at keep time", () => {
+  // One shared 1 MiB string: counted once per file, stored once.
+  const mib = "x".repeat(1024 * 1024);
+  const filesOf = (count: number, prefix = "f") =>
+    Object.fromEntries(Array.from({ length: count }, (_, i) => [`${prefix}${i}.txt`, mib]));
+  const entryFor = (owner: string, files: Record<string, string>) => ({
+    sessionMode: "invite" as const,
+    ownerSessionId: owner,
+    files,
+    summary: {} as OpenShellScanSummary,
+  });
+
+  // Keeps 270 MiB for one project and fills the budget with another, leaving less than 1 MiB free.
+  function nearlyFull(tag: string) {
+    const owner = `inv_sess_${tag}_${crypto.randomUUID()}`;
+    keepInviteSnapshot(`proj_${tag}_p`, entryFor(owner, filesOf(270)));
+    const free = INVITE_SNAPSHOT_BUDGET_BYTES - inviteSnapshotBytes();
+    // "g0.txt" and the like add at most 9 bytes of path per file.
+    keepInviteSnapshot(`proj_${tag}_fill`, entryFor(owner, filesOf(Math.floor((free - 4096) / (1024 * 1024 + 9)), "g")));
+    expect(INVITE_SNAPSHOT_BUDGET_BYTES - inviteSnapshotBytes()).toBeLessThan(1024 * 1024 + 4096 + 16 * 1024);
+    return owner;
+  }
+
+  test("a replacement by a smaller snapshot is kept when the budget is nearly full", () => {
+    const usedBase = inviteSnapshotBytes();
+    const owner = nearlyFull("smaller");
+    try {
+      const before = inviteSnapshotBytes();
+      keepInviteSnapshot("proj_smaller_p", entryFor(owner, filesOf(269)));
+      expect(listSandboxFiles("proj_smaller_p")).toHaveLength(269);
+      expect(inviteSnapshotBytes()).toBe(before - (1024 * 1024 + "f269.txt".length));
+    } finally {
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+  });
+
+  test("a result past the budget net of the replaced snapshot is refused; the previous one and its bytes stay", () => {
+    const usedBase = inviteSnapshotBytes();
+    const owner = nearlyFull("over");
+    try {
+      const before = inviteSnapshotBytes();
+      expect(() => keepInviteSnapshot("proj_over_p", entryFor(owner, filesOf(272)))).toThrow(TooManyRequestsError);
+      expect(inviteSnapshotBytes()).toBe(before);
+      expect(listSandboxFiles("proj_over_p")).toHaveLength(270);
+      // A new project past the budget is refused the same way.
+      expect(() => keepInviteSnapshot("proj_over_q", entryFor(owner, filesOf(2)))).toThrow(TooManyRequestsError);
+      expect(listSandboxFiles("proj_over_q")).toEqual([]);
+    } finally {
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+  });
+
+  test("replacement, logout and expiry release the kept bytes", async () => {
+    const usedBase = inviteSnapshotBytes();
+    // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100; UTF-8 bytes, not characters.
+    const owner = `inv_sess_release_${crypto.randomUUID()}`;
+    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "x".repeat(95) }));
+    expect(inviteSnapshotBytes()).toBe(usedBase + 100);
+    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "é".repeat(72) + "x" }));
+    expect(inviteSnapshotBytes()).toBe(usedBase + 150);
+    clearInviteSandboxes(owner);
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+
+    // Logout of a live invite session.
+    const loggedOut = await post("/api/auth/invite");
+    const token = loggedOut.json!.sessionToken as string;
+    const sessionId = StoreRepository.resolveSession(token)!.session.id;
+    keepInviteSnapshot("proj_release_logout", entryFor(sessionId, { "a.txt": "x".repeat(95) }));
+    expect(inviteSnapshotBytes()).toBe(usedBase + 100);
+    await post("/api/auth/logout", { session: token });
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+    expect(listSandboxFiles("proj_release_logout")).toEqual([]);
+
+    // Expiry of another, past its two-hour lifetime.
+    const expiring = createInviteWorkspace();
+    keepInviteSnapshot("proj_release_expiry", entryFor(expiring.session.id, { "a.txt": "x".repeat(95) }));
+    const beforeExpiry = inviteSnapshotBytes();
+    expect(beforeExpiry).toBe(usedBase + 100);
+    try {
+      setSystemTime(new Date(Date.now() + 3 * 60 * 60 * 1000));
+      getInviteCount();
+    } finally {
+      setSystemTime();
+    }
+    // Invites left by earlier test files expire too, so their snapshots may go with this one.
+    expect(inviteSnapshotBytes()).toBeLessThanOrEqual(beforeExpiry - 100);
+    expect(listSandboxFiles("proj_release_expiry")).toEqual([]);
+  });
+});
+
+describe("Invite upload route", () => {
+  async function send(path: string, u: { session: string; csrf: string }, init: { method?: string; body?: BodyInit; json?: unknown } = {}) {
+    const headers = new Headers({ "x-aeion-session": u.session, "x-aeion": "1", "x-csrf-token": u.csrf });
+    if (init.json !== undefined) headers.set("content-type", "application/json");
+    const res = await app.handle(
+      new Request(`http://127.0.0.1${path}`, {
+        method: init.method ?? "GET",
+        headers,
+        body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
+      }),
+    );
+    return { status: res.status, json: (await res.json().catch(() => null)) as Record<string, any> | null };
+  }
+
+  test("a request that fails before a result is kept leaves the previous snapshot and summary unchanged", async () => {
+    const inv = await post("/api/auth/invite");
+    const u = { session: inv.json!.sessionToken as string, csrf: inv.json!.user.csrfToken as string };
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-gate-zip-"));
+    try {
+      const created = await send("/api/projects", u, {
+        method: "POST",
+        json: { name: "Gate Upload", sourceKind: "empty", releaseVersion: "0.1.0" },
       });
-    } catch (err) {
-      failure = err;
+      expect(created.status).toBe(200);
+      const projectId = created.json!.project.id as string;
+      const zipPath = join(tmp, "src.zip");
+      const made = Bun.spawnSync([
+        PYTHON_BIN,
+        "-c",
+        `import zipfile\nwith zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:\n    z.writestr("src/a.ts", "export const a = 1;\\n")\n`,
+      ]);
+      expect(made.exitCode).toBe(0);
+      const upload = (form: FormData) => send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: form });
+      const validForm = async () => {
+        const form = new FormData();
+        form.set("archive", new File([await Bun.file(zipPath).arrayBuffer()], "src.zip"));
+        return form;
+      };
+
+      expect((await upload(await validForm())).status).toBe(200);
+      const kept = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(kept.json!.files).toEqual(["src/a.ts"]);
+      const keptBytes = inviteSnapshotBytes();
+
+      // No archive field: refused before any helper runs.
+      const missing = new FormData();
+      missing.set("other", "x");
+      expect((await upload(missing)).status).toBe(400);
+      // Not an archive: the helper fails.
+      const broken = new FormData();
+      broken.set("archive", new File([new TextEncoder().encode("not an archive")], "src.zip"));
+      const failed = await upload(broken);
+      expect(failed.status).toBeGreaterThanOrEqual(400);
+
+      const after = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(after.json!.files).toEqual(["src/a.ts"]);
+      expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
+      expect(inviteSnapshotBytes()).toBe(keptBytes);
+
+      // Both failures released the gate and the session mark: the next upload runs.
+      expect((await upload(await validForm())).status).toBe(200);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
     }
-    expect(failure).toBeInstanceOf(Error);
-    expect(failure).not.toBeInstanceOf(TooManyRequestsError);
-    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-    expect(inviteSnapshotBytes()).toBe(usedBase);
   }, 60_000);
-
-  test("a result larger than its reservation that would pass the budget is refused; the previous snapshot stays", () => {
-    const owner = `inv_sess_over_${crypto.randomUUID()}`;
-    // One shared 1 MiB string: counted once per file, stored once.
-    const mib = "x".repeat(1024 * 1024);
-    const files = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}.txt`, mib]));
-    const entry = (fileMap: Record<string, string>) => ({
-      sessionMode: "invite" as const,
-      ownerSessionId: owner,
-      files: fileMap,
-      summary: {} as OpenShellScanSummary,
-    });
-    const usedBase = inviteSnapshotBytes();
-    const reservedBase = inviteImportBytesReservedNow();
-    try {
-      keepInviteSnapshot("proj_over_a", entry({ "a.txt": "x".repeat(95) }), reserveInviteImport("proj_over_a"));
-      const other = reserveInviteImport("proj_over_other");
-      const mine = reserveInviteImport("proj_over_a");
-      try {
-        // 270 MiB is more than the 248 MiB reserved, and with the other 248 MiB it passes 512 MiB.
-        expect(() => keepInviteSnapshot("proj_over_a", entry(files(270)), mine)).toThrow(TooManyRequestsError);
-        expect(mine.open).toBe(false);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
-        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-        expect(listSandboxFiles("proj_over_a")).toEqual(["a.txt"]);
-      } finally {
-        releaseInviteImport(other);
-        releaseInviteImport(mine);
-      }
-    } finally {
-      clearInviteSandboxes(owner);
-    }
-    expect(inviteSnapshotBytes()).toBe(usedBase);
-    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-  });
-
-  test("a result within its reservation is kept even when other reservations fill the rest", () => {
-    const owner = `inv_sess_within_${crypto.randomUUID()}`;
-    const mib = "x".repeat(1024 * 1024);
-    // 247 files of 1 MiB plus their short paths stay under the 248 MiB reservation.
-    const fileMap = Object.fromEntries(Array.from({ length: 247 }, (_, i) => [`f${i}.txt`, mib]));
-    const usedBase = inviteSnapshotBytes();
-    const reservedBase = inviteImportBytesReservedNow();
-    const other = reserveInviteImport("proj_within_other");
-    const mine = reserveInviteImport("proj_within_a");
-    try {
-      expect(() => reserveInviteImport("proj_within_third")).toThrow(TooManyRequestsError);
-      keepInviteSnapshot(
-        "proj_within_a",
-        { sessionMode: "invite", ownerSessionId: owner, files: fileMap, summary: {} as OpenShellScanSummary },
-        mine,
-      );
-      expect(inviteSnapshotBytes()).toBeGreaterThan(usedBase + 247 * 1024 * 1024);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
-    } finally {
-      releaseInviteImport(other);
-      clearInviteSandboxes(owner);
-    }
-    expect(inviteSnapshotBytes()).toBe(usedBase);
-    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-  });
-
-  test("a kept import turns its reservation into its real bytes; replacement and teardown release them", () => {
-    const owner = `inv_sess_budget_${crypto.randomUUID()}`;
-    const entry = (text: string) => ({
-      sessionMode: "invite" as const,
-      ownerSessionId: owner,
-      files: { "a.txt": text },
-      summary: {} as OpenShellScanSummary,
-    });
-    // Other test files may hold snapshots in this process: measure from where they leave off.
-    const usedBase = inviteSnapshotBytes();
-    const reservedBase = inviteImportBytesReservedNow();
-    try {
-      const first = reserveInviteImport("proj_budget_a");
-      // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100.
-      keepInviteSnapshot("proj_budget_a", entry("x".repeat(95)), first);
-      expect(first.open).toBe(false);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-      expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-
-      // A replacement counts only its own bytes; UTF-8 bytes, not characters.
-      const second = reserveInviteImport("proj_budget_a");
-      keepInviteSnapshot("proj_budget_a", entry("é".repeat(72) + "x"), second);
-      expect(inviteSnapshotBytes()).toBe(usedBase + 150);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-      expect(listSandboxFiles("proj_budget_a")).toEqual(["a.txt"]);
-    } finally {
-      clearInviteSandboxes(owner);
-    }
-    expect(inviteSnapshotBytes()).toBe(usedBase);
-    expect(listSandboxFiles("proj_budget_a")).toEqual([]);
-  });
-
-  test("the peak reservation covers five output caps, and two imports fit the budget", () => {
-    expect(INVITE_IMPORT_PEAK_BYTES).toBeGreaterThanOrEqual(5 * MAX_INVITE_IMPORT_OUTPUT_BYTES);
-    expect(2 * INVITE_IMPORT_PEAK_BYTES).toBeLessThanOrEqual(INVITE_SNAPSHOT_BUDGET_BYTES);
-  });
-
-  describe("re-import admission", () => {
-    const mib = "x".repeat(1024 * 1024);
-    const filesOf = (count: number) =>
-      Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}.txt`, mib]));
-    const entryFor = (owner: string, files: Record<string, string>) => ({
-      sessionMode: "invite" as const,
-      ownerSessionId: owner,
-      files,
-      summary: {} as OpenShellScanSummary,
-    });
-
-    test("another project is refused while a large snapshot fills the budget; the owner's re-import releases it", () => {
-      const owner = `inv_sess_replace_${crypto.randomUUID()}`;
-      const usedBase = inviteSnapshotBytes();
-      const reservedBase = inviteImportBytesReservedNow();
-      let mine: ReturnType<typeof reserveInviteImport> | null = null;
-      try {
-        // 270 MiB kept leaves less than one peak free.
-        keepInviteSnapshot("proj_replace_p", entryFor(owner, filesOf(270)), reserveInviteImport("proj_replace_p"));
-        const keptBytes = inviteSnapshotBytes() - usedBase;
-        expect(keptBytes).toBeGreaterThan(INVITE_SNAPSHOT_BUDGET_BYTES - INVITE_IMPORT_PEAK_BYTES);
-
-        expect(() => reserveInviteImport("proj_replace_q")).toThrow(TooManyRequestsError);
-        expect(inviteSnapshotBytes()).toBe(usedBase + keptBytes);
-        expect(listSandboxFiles("proj_replace_p")).toHaveLength(270);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-
-        mine = reserveInviteImport("proj_replace_p");
-        expect(mine.open).toBe(true);
-        expect(inviteSnapshotBytes()).toBe(usedBase);
-        expect(listSandboxFiles("proj_replace_p")).toEqual([]);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
-      } finally {
-        releaseInviteImport(mine);
-        clearInviteSandboxes(owner);
-      }
-      expect(inviteSnapshotBytes()).toBe(usedBase);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-    });
-
-    test("a re-import is refused when releasing the project's snapshot would not make room; the snapshot stays", () => {
-      const owner = `inv_sess_noroom_${crypto.randomUUID()}`;
-      const usedBase = inviteSnapshotBytes();
-      const reservedBase = inviteImportBytesReservedNow();
-      const others: Array<ReturnType<typeof reserveInviteImport>> = [];
-      try {
-        keepInviteSnapshot("proj_noroom_p", entryFor(owner, { "a.txt": "x".repeat(95) }), reserveInviteImport("proj_noroom_p"));
-        others.push(reserveInviteImport("proj_noroom_q"), reserveInviteImport("proj_noroom_r"));
-
-        expect(() => reserveInviteImport("proj_noroom_p")).toThrow(TooManyRequestsError);
-        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-        expect(listSandboxFiles("proj_noroom_p")).toEqual(["a.txt"]);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * INVITE_IMPORT_PEAK_BYTES);
-      } finally {
-        for (const reservation of others) releaseInviteImport(reservation);
-        clearInviteSandboxes(owner);
-      }
-      expect(inviteSnapshotBytes()).toBe(usedBase);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-    });
-
-    test("a re-import that fits as is keeps the previous snapshot until the new one is kept", () => {
-      const owner = `inv_sess_fits_${crypto.randomUUID()}`;
-      const usedBase = inviteSnapshotBytes();
-      const reservedBase = inviteImportBytesReservedNow();
-      let second: ReturnType<typeof reserveInviteImport> | null = null;
-      try {
-        keepInviteSnapshot("proj_fits_p", entryFor(owner, { "a.txt": "x".repeat(95) }), reserveInviteImport("proj_fits_p"));
-
-        second = reserveInviteImport("proj_fits_p");
-        expect(listSandboxFiles("proj_fits_p")).toEqual(["a.txt"]);
-        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-
-        keepInviteSnapshot("proj_fits_p", entryFor(owner, { "b.txt": "y".repeat(45) }), second);
-        expect(listSandboxFiles("proj_fits_p")).toEqual(["b.txt"]);
-        expect(inviteSnapshotBytes()).toBe(usedBase + 50);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-      } finally {
-        releaseInviteImport(second);
-        clearInviteSandboxes(owner);
-      }
-      expect(inviteSnapshotBytes()).toBe(usedBase);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
-    });
-  });
 });
 
 describe("Bounded helper output", () => {

@@ -9,12 +9,15 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import traceback
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -26,6 +29,14 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_EXPANSION_RATIO = 25.0
 MAX_REJECTED_ENTRIES = 100
 MAX_REJECTED_ENTRY_CHARS = 300
+
+# The end-of-central-directory records of a zip, read for the entry count before zipfile loads the directory.
+_ZIP_EOCD_SIG = b"PK\x05\x06"
+_ZIP_EOCD_SIZE = 22
+_ZIP64_EOCD_SIG = b"PK\x06\x06"
+_ZIP64_EOCD_SIZE = 56
+_ZIP64_LOCATOR_SIG = b"PK\x06\x07"
+_ZIP64_LOCATOR_SIZE = 20
 
 # How json.dumps(ensure_ascii=False) grows a string: one extra byte per short escape, five per \u00XX.
 _JSON_SHORT_ESCAPES = '"\\\b\f\n\r\t'
@@ -77,6 +88,14 @@ def _validate_rel_path(raw_name: str) -> PurePosixPath | None:
     return PurePosixPath(*parts)
 
 
+def _reject(rejected: list[str], name: object, reason: str) -> None:
+    """Records one rejected entry while fewer than the cap are held, each cut to its character limit."""
+    # Bounded as entries arrive, so an archive of many bad names never grows the list.
+    if len(rejected) >= MAX_REJECTED_ENTRIES:
+        return
+    rejected.append(f"{str(name)[:MAX_REJECTED_ENTRY_CHARS]}: {reason}"[:MAX_REJECTED_ENTRY_CHARS])
+
+
 def _scrub_bytes(rel_path: str, raw: bytes) -> tuple[bytes, int, bool]:
     basename = PurePosixPath(rel_path).name.lower()
     if basename.startswith(".env") or basename.endswith((".pem", ".key", ".p12", ".pfx")):
@@ -116,7 +135,7 @@ def _add_file_to_snapshot(
 ) -> tuple[int, int]:
     """Adds one scrubbed file; returns the result's output bytes so far and the file's redactions."""
     if len(raw) > MAX_FILE_BYTES:
-        rejected.append(f"{rel_path}: exceeds 2 MiB per-file text limit")
+        _reject(rejected, rel_path, "exceeds 2 MiB per-file text limit")
         return output_bytes, 0
     scrubbed, redactions, _is_env = _scrub_bytes(rel_path, raw)
     if not scrubbed:
@@ -135,6 +154,31 @@ def _add_file_to_snapshot(
     return output_bytes, redactions
 
 
+def _zip_declared_entries(archive_path: Path) -> int:
+    """The entry count a zip's end-of-central-directory records declare (the larger of the classic and
+    ZIP64 counts), or 0 when there is no such record and zipfile is left to refuse the file."""
+    with archive_path.open("rb") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        # The record ends the file, after a comment of at most 65,535 bytes.
+        tail_start = max(0, size - _ZIP_EOCD_SIZE - 0xFFFF)
+        fh.seek(tail_start)
+        tail = fh.read()
+        at = tail.rfind(_ZIP_EOCD_SIG)
+        if at < 0 or len(tail) - at < _ZIP_EOCD_SIZE:
+            return 0
+        (count,) = struct.unpack("<H", tail[at + 10 : at + 12])
+        # A ZIP64 record and its locator sit right before the classic record.
+        eocd_pos = tail_start + at
+        zip64_pos = eocd_pos - _ZIP64_LOCATOR_SIZE - _ZIP64_EOCD_SIZE
+        if zip64_pos >= 0:
+            fh.seek(zip64_pos)
+            block = fh.read(_ZIP64_EOCD_SIZE + _ZIP64_LOCATOR_SIZE)
+            if block[:4] == _ZIP64_EOCD_SIG and block[_ZIP64_EOCD_SIZE : _ZIP64_EOCD_SIZE + 4] == _ZIP64_LOCATOR_SIG:
+                (count64,) = struct.unpack("<Q", block[32:40])
+                count = max(count, count64)
+        return count
+
+
 def _quarantine_zip(archive_path: Path, max_output_bytes: int | None = None) -> dict[str, Any]:
     compressed_bytes = archive_path.stat().st_size
     if compressed_bytes > MAX_ARCHIVE_BYTES:
@@ -146,6 +190,10 @@ def _quarantine_zip(archive_path: Path, max_output_bytes: int | None = None) -> 
     redactions_total = 0
     output_bytes = 0
 
+    # Refused before zipfile reads the central directory into memory.
+    if _zip_declared_entries(archive_path) > MAX_FILES:
+        raise ValueError(f"Archive exceeds file count limit ({MAX_FILES}).")
+
     with zipfile.ZipFile(archive_path, "r") as zf:
         infos = zf.infolist()
         if len(infos) > MAX_FILES:
@@ -153,14 +201,14 @@ def _quarantine_zip(archive_path: Path, max_output_bytes: int | None = None) -> 
         for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
             if stat.S_ISLNK(mode):
-                rejected.append(f"{info.filename}: symlink rejected")
+                _reject(rejected, info.filename, "symlink rejected")
                 continue
             if info.is_dir():
                 continue
             rel = _validate_rel_path(info.filename)
             if rel is None:
                 if not any(part in SKIPPED_DIRS for part in info.filename.split("/")):
-                    rejected.append(f"{info.filename}: unsafe or traversal path")
+                    _reject(rejected, info.filename, "unsafe or traversal path")
                 continue
             expanded_total += info.file_size
             if expanded_total > MAX_EXPANDED_BYTES:
@@ -168,12 +216,12 @@ def _quarantine_zip(archive_path: Path, max_output_bytes: int | None = None) -> 
             if compressed_bytes > 0 and (expanded_total / compressed_bytes) > MAX_EXPANSION_RATIO and expanded_total > 10 * 1024 * 1024:
                 raise ValueError("Zip bomb protection triggered: abnormal compression ratio.")
             if len(files) >= MAX_FILES:
-                rejected.append(f"{rel}: skipped past file count limit")
+                _reject(rejected, rel, "skipped past file count limit")
                 continue
             with zf.open(info, "r") as fh:
                 raw = fh.read(MAX_FILE_BYTES + 1)
             if len(raw) > MAX_FILE_BYTES:
-                rejected.append(f"{rel}: file larger than 2 MiB")
+                _reject(rejected, rel, "file larger than 2 MiB")
                 continue
             output_bytes, red = _add_file_to_snapshot(
                 files, rejected, rel.as_posix(), raw, output_bytes, max_output_bytes
@@ -195,19 +243,24 @@ def _quarantine_tar(archive_path: Path, max_output_bytes: int | None = None) -> 
     output_bytes = 0
 
     with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf:
+        while True:
+            member = tf.next()
+            if member is None:
+                break
+            # tarfile keeps every member it has read; dropped here, the walk holds one at a time.
+            tf.members.clear()
             if len(files) >= MAX_FILES:
-                rejected.append(f"{member.name}: file count limit reached")
+                _reject(rejected, member.name, "file count limit reached")
                 break
             if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
-                rejected.append(f"{member.name}: special/link entry rejected")
+                _reject(rejected, member.name, "special/link entry rejected")
                 continue
             if not member.isfile():
                 continue
             rel = _validate_rel_path(member.name)
             if rel is None:
                 if not any(part in SKIPPED_DIRS for part in member.name.split("/")):
-                    rejected.append(f"{member.name}: unsafe or traversal path")
+                    _reject(rejected, member.name, "unsafe or traversal path")
                 continue
             expanded_total += member.size
             if expanded_total > MAX_EXPANDED_BYTES:
@@ -219,7 +272,7 @@ def _quarantine_tar(archive_path: Path, max_output_bytes: int | None = None) -> 
                 continue
             raw = extracted.read(MAX_FILE_BYTES + 1)
             if len(raw) > MAX_FILE_BYTES:
-                rejected.append(f"{rel}: file larger than 2 MiB")
+                _reject(rejected, rel, "file larger than 2 MiB")
                 continue
             output_bytes, red = _add_file_to_snapshot(
                 files, rejected, rel.as_posix(), raw, output_bytes, max_output_bytes
@@ -245,20 +298,20 @@ def _quarantine_directory(root_dir: Path, max_output_bytes: int | None = None) -
             rel_posix = PurePosixPath(*fpath.relative_to(resolved_root).parts).as_posix()
             # The cap ends the whole walk: breaking one folder's loop let every later folder add more.
             if len(files) >= MAX_FILES:
-                rejected.append(f"{rel_posix}: file count limit reached, the rest of the tree skipped")
+                _reject(rejected, rel_posix, "file count limit reached, the rest of the tree skipped")
                 return _finalize_snapshot(files, rejected, expanded_total, redactions_total)
             if fpath.is_symlink():
-                rejected.append(f"{rel_posix}: symlink rejected")
+                _reject(rejected, rel_posix, "symlink rejected")
                 continue
             try:
                 fd = os.open(fpath, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             except OSError as exc:
-                rejected.append(f"{rel_posix}: open blocked ({exc})")
+                _reject(rejected, rel_posix, f"open blocked ({exc})")
                 continue
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    rejected.append(f"{rel_posix}: non-regular file rejected")
+                    _reject(rejected, rel_posix, "non-regular file rejected")
                     continue
                 if expanded_total + st.st_size > MAX_EXPANDED_BYTES:
                     raise ValueError("Repository exceeds 250 MiB quarantined ceiling.")
@@ -267,7 +320,7 @@ def _quarantine_directory(root_dir: Path, max_output_bytes: int | None = None) -
                 os.close(fd)
             expanded_total += len(raw)
             if len(raw) > MAX_FILE_BYTES:
-                rejected.append(f"{rel_posix}: file larger than 2 MiB")
+                _reject(rejected, rel_posix, "file larger than 2 MiB")
                 continue
             output_bytes, red = _add_file_to_snapshot(
                 files, rejected, rel_posix, raw, output_bytes, max_output_bytes
@@ -294,8 +347,8 @@ def _finalize_snapshot(
         "fileCount": len(files),
         "quarantinedCount": len(files),
         "redactedSecretsCount": redactions_total,
-        # Entries quote archive names: bounded in count and length, so the metadata stays small.
-        "rejectedEntries": [entry[:MAX_REJECTED_ENTRY_CHARS] for entry in rejected[:MAX_REJECTED_ENTRIES]],
+        # Bounded as they were recorded (_reject): at most 100 entries of 300 characters.
+        "rejectedEntries": rejected,
         "rootDigest": hasher.hexdigest(),
         "files": files,
     }
@@ -359,8 +412,20 @@ def _read_max_output_bytes(raw: Any) -> int | None:
     return raw
 
 
+def _apply_memory_limit(raw: Any) -> None:
+    """Caps this process's data segment, and so its children's (git clone); absent means no cap.
+    Anything but a positive integer is refused, and a cap that cannot be set fails the run."""
+    if raw is None:
+        return
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError("maxMemoryBytes must be a positive integer.")
+    resource.setrlimit(resource.RLIMIT_DATA, (raw, raw))
+
+
 def main() -> int:
     payload = json.loads(sys.stdin.read())
+    # Before any archive or clone work, so every allocation of the run counts against it.
+    _apply_memory_limit(payload.get("maxMemoryBytes"))
     action = payload.get("action")
     max_output_bytes = _read_max_output_bytes(payload.get("maxOutputBytes"))
     if action == "quarantine_archive":
@@ -379,9 +444,22 @@ def main() -> int:
     return 0
 
 
+# Written as is when even the error line cannot be built.
+_MEMORY_ERROR_JSON = '{"error": "MemoryError: the import exceeds the memory limit of this run."}'
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        sys.stdout.write(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+        # The failed run's frames still hold its data: free them before the error line is built.
+        traceback.clear_frames(exc.__traceback__)
+        try:
+            message = (
+                _MEMORY_ERROR_JSON
+                if isinstance(exc, MemoryError)
+                else json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+            )
+        except MemoryError:
+            message = _MEMORY_ERROR_JSON
+        sys.stdout.write(message)
         sys.exit(1)

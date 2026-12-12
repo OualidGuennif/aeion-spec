@@ -7,11 +7,14 @@ import { stopLoopbackRelayServer } from "./relay/context-relay.ts";
 const port = Number(process.env.AEION_API_PORT || 4171);
 
 // Elysia shares the port by default; a second instance must fail instead of silently splitting traffic.
+// The body bound is the server's own: a streamed request carries no content-length to check. It matches
+// the 105 MiB the web proxy forwards on every route, plus 1 MiB of slack.
 const server = app.listen({
   hostname: "127.0.0.1",
   port,
   idleTimeout: 255,
   reusePort: false,
+  maxRequestBodySize: 106 * 1024 * 1024,
 });
 
 console.log(

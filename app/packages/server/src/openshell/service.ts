@@ -16,7 +16,7 @@ import {
   type OpenShellScanSummary,
   type SessionMode,
 } from "@aeion-spec/shared";
-import { TooManyRequestsError } from "../auth/limits.ts";
+import { ConcurrencyGate, TooManyRequestsError } from "../auth/limits.ts";
 import { inviteWorkspaceExists } from "../db/repository.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../../..");
@@ -87,62 +87,45 @@ export const MAX_INVITE_IMPORT_OUTPUT_BYTES = 40 * MIB;
 // Left out of the helper's share for the result's counts, digest and at most 100 rejected entries.
 const HELPER_METADATA_BYTES = 1 * MIB;
 const MAX_HELPER_STDERR_BYTES = 1 * MIB;
+// The data segment of an invite import's helper, set by the kernel (RLIMIT_DATA); a git clone inherits it.
+export const MAX_INVITE_HELPER_MEMORY_BYTES = 256 * MIB;
 
-// The RAM one invite import can hold at its peak, with the output cap C. While the helper runs, it holds
-// at most 4 bytes per kept character (CPython str; every character costs at least 1 output byte) and the
-// server the stdout read so far (C). Once it exits, the server holds the decoded text (2C, UTF-16) and
-// the parsed files (2C). 48 MiB covers the interpreter, one file being scrubbed and the output chunks.
-// Two invite imports in flight still fit the budget.
-export const INVITE_IMPORT_PEAK_BYTES = 5 * MAX_INVITE_IMPORT_OUTPUT_BYTES + 48 * MIB;
-let inviteImportBytesReserved = 0;
-
-export function inviteImportBytesReservedNow(): number {
-  return inviteImportBytesReserved;
-}
-
-/** Worst-case RAM held for one invite import in flight; released once, by keep or by the caller. */
-export interface ImportReservation {
-  bytes: number;
-  open: boolean;
-}
+// The RAM of one invite import, and the gate below runs one at a time: the request body (<= 106 MiB,
+// bounded by the server), the parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB,
+// kernel-enforced); its stdout read by the server (<= 40 MiB, briefly twice while joined), then the
+// decoded text and the parsed files (at most 2 bytes per character each, <= 80 MiB each). Their sum,
+// about 0.8 GiB, bounds the import in flight before garbage collection; the budget above bounds only
+// kept snapshots, so invite RAM stays within about 1.3 GiB in all.
+const inviteImportGate = new ConcurrencyGate(1, 4);
+// Invite sessions with an import queued or running: one each, so that one session cannot fill the queue.
+const inviteImportSessions = new Set<string>();
 
 /**
- * Reserves an import's peak RAM for `projectId` before its helper starts. When kept snapshots, other
- * reservations and this one would pass the budget, the project's own kept snapshot is released first if
- * that makes room; otherwise throws TooManyRequestsError and changes nothing.
+ * Runs one invite import: at most one at a time with four waiting, and one per invite session; past
+ * either, throws TooManyRequestsError. The slot and the session mark are released however `task` ends.
  */
-export function reserveInviteImport(projectId: string): ImportReservation {
-  const free = INVITE_SNAPSHOT_BUDGET_BYTES - inviteSnapshotBytesUsed - inviteImportBytesReserved;
-  if (free < INVITE_IMPORT_PEAK_BYTES) {
-    const ownBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
-    if (free + ownBytes < INVITE_IMPORT_PEAK_BYTES) {
-      throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
-    }
-    // A kept snapshot stays in RAM while the import runs, so it counts as free only once released.
-    dropSnapshot(projectId);
+export async function runInviteImport<T>(ownerSessionId: string, task: () => Promise<T>): Promise<T> {
+  if (inviteImportSessions.has(ownerSessionId)) {
+    throw new TooManyRequestsError("An import is already in progress for this session; retry when it ends.", 5);
   }
-  inviteImportBytesReserved += INVITE_IMPORT_PEAK_BYTES;
-  return { bytes: INVITE_IMPORT_PEAK_BYTES, open: true };
-}
-
-export function releaseInviteImport(reservation: ImportReservation | null): void {
-  if (!reservation?.open) return;
-  reservation.open = false;
-  inviteImportBytesReserved -= reservation.bytes;
+  inviteImportSessions.add(ownerSessionId);
+  try {
+    return await inviteImportGate.run(task);
+  } finally {
+    inviteImportSessions.delete(ownerSessionId);
+  }
 }
 
 /**
- * Keeps an invite snapshot in RAM, replacing the project's previous one, and releases its reservation.
- * Throws TooManyRequestsError, keeping nothing and leaving the previous snapshot, when the real bytes
- * with other imports' reservations would pass the budget.
+ * Keeps an invite snapshot in RAM, replacing the project's previous one. Throws TooManyRequestsError,
+ * keeping nothing and leaving the previous snapshot, when the kept snapshots would pass the budget once
+ * this one replaces the project's previous one.
  */
-export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry, reservation: ImportReservation): void {
+export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry): void {
   const bytes = snapshotBytes(entry.files);
-  // The reservation only admitted the import; the budget is enforced here, on the real bytes.
-  releaseInviteImport(reservation);
   const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
-  // A result within its reservation always fits: admission kept used + reserved within the budget.
-  if (inviteSnapshotBytesUsed - replacedBytes + bytes + inviteImportBytesReserved > INVITE_SNAPSHOT_BUDGET_BYTES) {
+  // Net of the replaced snapshot: a smaller re-import is kept even when the budget is nearly full.
+  if (inviteSnapshotBytesUsed - replacedBytes + bytes > INVITE_SNAPSHOT_BUDGET_BYTES) {
     throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
   }
   dropSnapshot(projectId);
@@ -260,83 +243,76 @@ export async function readBoundedUploadBytes(
       `Upload size (${file.size} bytes) exceeds strict 100 MiB ceiling (${MAX_UPLOAD_BYTES} bytes).`,
     );
   }
+  // Each chunk is copied into one buffer of the file's size as it arrives: the chunks are never all held.
+  const out = new Uint8Array(file.size);
   const reader = file.stream().getReader();
-  const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      total += value.byteLength;
-      if (total > MAX_UPLOAD_BYTES) {
+      if (total + value.byteLength > out.byteLength) {
         await reader.cancel("Exceeded 100 MiB upload ceiling");
         throw new PayloadTooLargeError(
-          `Upload aborted at byte ${total}: exceeds strict 100 MiB ceiling.`,
+          `Upload aborted at byte ${total + value.byteLength}: exceeds strict 100 MiB ceiling.`,
         );
       }
-      chunks.push(value);
+      out.set(value, total);
+      total += value.byteLength;
     }
   } finally {
     reader.releaseLock();
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+  return total === out.byteLength ? out : out.subarray(0, total);
 }
 
+// Payload limits for one helper run: invite imports are capped, authenticated imports are not.
+function helperLimits(invite: boolean): { maxOutputBytes: number | null; maxMemoryBytes: number | null } {
+  return {
+    maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
+    maxMemoryBytes: invite ? MAX_INVITE_HELPER_MEMORY_BYTES : null,
+  };
+}
+
+/**
+ * Quarantines an uploaded archive and keeps its snapshot. It never takes the invite import gate: an
+ * invite caller already holds it (the upload route takes it before reading the body), and a second
+ * wait on a one-slot gate would never end.
+ */
 export async function ingestUploadedArchive(params: {
   projectId: string;
   sessionMode: SessionMode;
   ownerSessionId: string;
   filename: string;
   archiveBytes: Uint8Array;
-  // The upload route reserves before reading the body; without one, an invite import reserves here.
-  reservation?: ImportReservation | null;
 }): Promise<OpenShellScanSummary> {
   if (params.archiveBytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new PayloadTooLargeError("Archive exceeds strict 100 MiB ceiling.");
   }
-  // Reserve before the quarantine helper runs; a full budget refuses here.
   const invite = params.sessionMode === "invite";
-  const ownReservation =
-    params.reservation === undefined && invite ? reserveInviteImport(params.projectId) : null;
+  const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
   try {
-    const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
-    try {
-      const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
-      const tempArchive = join(tempDir, safeName);
-      writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-      // An invite import's output is capped on both sides, so its peak stays within its reservation.
-      const q = await runPythonScript<QuarantineResult>(
-        QUARANTINE_PY,
-        {
-          action: "quarantine_archive",
-          archivePath: tempArchive,
-          filename: safeName,
-          maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
-        },
-        invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
-      );
-      return await registerQuarantinedSource({
-        projectId: params.projectId,
-        sessionMode: params.sessionMode,
-        ownerSessionId: params.ownerSessionId,
-        sourceKind: "upload",
-        quarantine: q,
-        reservation: params.reservation ?? ownReservation,
-      });
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
+    const tempArchive = join(tempDir, safeName);
+    writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
+    const q = await runPythonScript<QuarantineResult>(
+      QUARANTINE_PY,
+      { action: "quarantine_archive", archivePath: tempArchive, filename: safeName, ...helperLimits(invite) },
+      invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
+    );
+    return await registerQuarantinedSource({
+      projectId: params.projectId,
+      sessionMode: params.sessionMode,
+      ownerSessionId: params.ownerSessionId,
+      sourceKind: "upload",
+      quarantine: q,
+    });
   } finally {
-    releaseInviteImport(ownReservation);
+    rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
+/** Clones and quarantines a GitHub repository and keeps its snapshot; an invite import takes the gate here. */
 export async function ingestGithubSource(params: {
   projectId: string;
   sessionMode: SessionMode;
@@ -345,35 +321,30 @@ export async function ingestGithubSource(params: {
   repoUrl: string;
   githubToken?: string;
 }): Promise<OpenShellScanSummary> {
-  // Reserve before the clone runs; a full budget refuses here.
   const invite = params.sessionMode === "invite";
-  const reservation = invite ? reserveInviteImport(params.projectId) : null;
-  try {
+  const ingest = async () => {
     if (params.githubToken) {
       await verifyGithubTokenScope(params.repoUrl, params.githubToken);
     }
-    // An invite import's output is capped on both sides, so its peak stays within its reservation.
     const q = await runPythonScript<QuarantineResult>(
       QUARANTINE_PY,
       {
         action: "quarantine_github",
         repoUrl: params.repoUrl,
         token: params.githubToken ?? null,
-        maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
+        ...helperLimits(invite),
       },
       invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
     );
-    return await registerQuarantinedSource({
+    return registerQuarantinedSource({
       projectId: params.projectId,
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
       sourceKind: params.sourceKind,
       quarantine: q,
-      reservation,
     });
-  } finally {
-    releaseInviteImport(reservation);
-  }
+  };
+  return invite ? runInviteImport(params.ownerSessionId, ingest) : ingest();
 }
 
 async function verifyGithubTokenScope(
@@ -409,9 +380,8 @@ async function registerQuarantinedSource(params: {
   ownerSessionId: string;
   sourceKind: "upload" | "github_public" | "github_private";
   quarantine: QuarantineResult;
-  reservation: ImportReservation | null;
 }): Promise<OpenShellScanSummary> {
-  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine, reservation } = params;
+  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine } = params;
   const probe =
     sessionMode === "invite"
       ? await probeOpenShellRuntime()
@@ -443,16 +413,12 @@ async function registerQuarantinedSource(params: {
     if (!inviteWorkspaceExists(ownerSessionId)) {
       throw new Error("The invite session ended during the import; nothing was kept.");
     }
-    // Fail closed: an invite import is kept only against its open reservation.
-    if (!reservation?.open) {
-      throw new Error("The import has no memory reservation; nothing was kept.");
-    }
     keepInviteSnapshot(projectId, {
       sessionMode,
       ownerSessionId,
       files: quarantine.files,
       summary,
-    }, reservation);
+    });
   } else {
     dropSnapshot(projectId);
   }

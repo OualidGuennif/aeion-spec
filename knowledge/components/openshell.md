@@ -66,22 +66,35 @@ files in RAM only; registered projects get read-only (`0444`) files under
 - An invite import's result is capped at 40 MiB of JSON output. The helper gets the cap less 1 MiB
   for metadata as `maxOutputBytes`, counts each kept file's exact output bytes and stops with an error
   past it; the server reads at most 40 MiB of its stdout (and 1 MiB of stderr), and past that kills
-  the helper and answers 413. Rejected entries are cut to 300 characters. Without `maxOutputBytes`
-  (authenticated imports) the helper is unbounded as before.
-- All invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
-  contents), enforced when a result is kept. Before its helper starts, an invite import reserves its
-  transient peak, 248 MiB: 5 times the output cap (the helper's text at up to 4 bytes per character
-  plus the stdout read so far, then the decoded text and the parsed files at 2 bytes per character
-  each) plus 48 MiB for the interpreter, one file being scrubbed and the output chunks. It is
-  refused with 429 when kept snapshots, other reservations and its own would pass the budget, so at
-  most two invite imports run at once; an upload reserves before its body is read, and the body
-  itself is bounded separately by the 100 MiB ceiling. When only releasing the project's own kept
-  snapshot makes room, a re-import releases it first and is admitted (if it then fails, the project
-  has no snapshot until its next import); otherwise the snapshot stays until the new one is kept. The
-  reservation is released however the import ends. At keep time the real bytes, net of the project's
-  replaced snapshot, plus other imports' reservations must fit the budget, or the import is refused
-  with 429, nothing is kept and the previous snapshot stays; a result within its reservation always
-  fits. Replacement, logout and expiry release the kept bytes.
+  the helper and answers 413. Without `maxOutputBytes` (authenticated imports) the helper is
+  unbounded as before.
+- An invite import's helper also gets `maxMemoryBytes` (256 MiB): before any archive or clone work it
+  sets `RLIMIT_DATA` to it, so the kernel refuses its allocations past the cap, and a `git clone`
+  child inherits it. A value that is not a positive integer, or a cap that cannot be set, fails the
+  run; a `MemoryError` ends in the usual `{"error": ...}` line with exit 1. Authenticated imports
+  send `null`, no cap.
+- The helper's metadata stays small: rejected entries are recorded only while fewer than 100 are held,
+  each cut to 300 characters; a tar walk drops each member once read instead of caching them all and
+  stops at the file cap; a zip whose end-of-central-directory record (classic or ZIP64) declares more
+  than 15,000 entries is refused before the directory is loaded. A record that understates the
+  directory is left to the memory cap.
+- Invite imports run one at a time, with at most four waiting and one per invite session; any other
+  is refused with 429, and the slot and the session mark are released however the import ends. The
+  upload route takes the slot before it reads the body and holds it through validation, quarantine
+  and keep; a GitHub import takes it itself, and the shared archive ingest never takes it.
+- The API bounds every request body at 106 MiB itself (`maxRequestBodySize`), since a streamed body
+  through the web proxy carries no `content-length`; the proxy forwards at most 105 MiB.
+- One invite import in flight holds at most: the body (106 MiB), the parsed file and its byte copy
+  (100 MiB each), the helper (256 MiB), its stdout (40 MiB, briefly twice while joined), then the
+  decoded text and the parsed files (80 MiB each, 2 bytes per character): about 0.8 GiB before
+  garbage collection.
+- All kept invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
+  contents), checked when a result is kept, net of the project's snapshot it replaces: a smaller
+  re-import is kept even when the budget is nearly full, and a result past it is refused with 429,
+  nothing is kept and the previous snapshot stays. A previous snapshot is never released ahead of
+  time, so a failed import leaves the project's snapshot and stored summary as they were.
+  Replacement, logout and expiry release the kept bytes. The budget bounds kept snapshots only: with
+  the import in flight, invite RAM stays within about 1.3 GiB.
 
 ## Determinism
 

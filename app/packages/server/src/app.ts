@@ -39,7 +39,7 @@ import {
   startInviteSession,
   UnauthorizedError,
 } from "./auth/service.ts";
-import { clientKeyFor, clientLimits, TooManyRequestsError } from "./auth/limits.ts";
+import { clientKeyFor, clientLimits, type FixedWindowLimiter, TooManyRequestsError } from "./auth/limits.ts";
 import {
   buildAxiom03Document,
   compareAxiom03Releases,
@@ -60,8 +60,7 @@ import {
   probeOpenShellRuntime,
   readBoundedUploadBytes,
   readSandboxSlice,
-  releaseInviteImport,
-  reserveInviteImport,
+  runInviteImport,
 } from "./openshell/service.ts";
 import { discoverOpenCodeGoModels } from "./relay/context-relay.ts";
 import { MissingVaultCredentialError } from "./relay/flue-runner.ts";
@@ -260,6 +259,13 @@ function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+// The per-client window of each pre-auth endpoint, by exact path.
+const PRE_AUTH_LIMITS = new Map<string, FixedWindowLimiter>([
+  ["/api/auth/login", clientLimits.login],
+  ["/api/auth/register", clientLimits.register],
+  ["/api/auth/invite", clientLimits.invite],
+]);
+
 export const app = new Elysia({ name: "aeion-spec-api" })
   .use(
     cors({
@@ -286,6 +292,13 @@ export const app = new Elysia({ name: "aeion-spec-api" })
     if (error instanceof TooManyRequestsError) set.headers["retry-after"] = String(error.retryAfterSeconds);
     return { error: mapped.message };
   })
+  // Pre-auth windows count every request before its body is read or validated, so an invalid body counts too.
+  .onRequest(({ request, server }) => {
+    if (request.method !== "POST") return;
+    // The router also matches a path with a trailing slash.
+    const limiter = PRE_AUTH_LIMITS.get(new URL(request.url).pathname.replace(/\/+$/, ""));
+    limiter?.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
+  })
   // Health & System Capabilities
   .get("/api/health", async () => {
     const openshell = await probeOpenShellRuntime();
@@ -305,8 +318,7 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   // Auth + Dual Persistence Modes (Authenticated vs RAM-Only Invite Mode)
   .post(
     "/api/auth/register",
-    async ({ body, request, server, set }) => {
-      clientLimits.register.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
+    async ({ body, set }) => {
       const res = await registerUser(body);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
@@ -323,8 +335,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   .post(
     "/api/auth/login",
     async ({ body, request, server, set }) => {
+      // The same key the request window was counted under, for the login backoff.
       const clientKey = clientKeyFor(request.headers, server?.requestIP(request)?.address);
-      clientLimits.login.hit(clientKey);
       const res = await loginUser(body, clientKey);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
@@ -334,8 +346,7 @@ export const app = new Elysia({ name: "aeion-spec-api" })
     },
     { body: LoginBodySchema },
   )
-  .post("/api/auth/invite", ({ request, server, set }) => {
-    clientLimits.invite.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
+  .post("/api/auth/invite", ({ set }) => {
     const res = startInviteSession();
     set.headers["set-cookie"] = buildSessionCookieHeader(
       res.rawToken,
@@ -487,9 +498,7 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       set.status = 413;
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
-    // An invite import reserves its peak RAM before the body is read; refused when the budget is full.
-    const reservation = ctx.user.mode === "invite" ? reserveInviteImport(project.id) : null;
-    try {
+    const importArchive = async () => {
       const form = await request.formData();
       const file = form.get("archive");
       if (!(file instanceof Blob)) {
@@ -504,13 +513,12 @@ export const app = new Elysia({ name: "aeion-spec-api" })
         ownerSessionId: ctx.session.id,
         filename,
         archiveBytes: bytes,
-        reservation,
       });
       StoreRepository.updateProjectOpenShell(ctx.db, project.id, summary);
       return { summary };
-    } finally {
-      releaseInviteImport(reservation);
-    }
+    };
+    // An invite import takes the import gate before the body is read and holds it until the result is kept.
+    return ctx.user.mode === "invite" ? runInviteImport(ctx.session.id, importArchive) : importArchive();
   })
   .get("/api/projects/:projectId/source/files", ({ request, params, set }) => {
     const ctx = requireAuthContext(request.headers);

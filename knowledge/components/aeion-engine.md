@@ -71,13 +71,14 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
 - Auth uses Argon2id hashes (`Bun.password`) and CSRF-guarded HttpOnly cookies; Invite Mode wipes all
   in-memory projects, vault secrets, and interviews cleanly on logout or TTL expiry.
 - The pre-auth endpoints are bounded. Per client key (best effort): login 10/min, register 5 per
-  15 min, invite 5 per 10 min. At most 50 invite workspaces live at once. Every Argon2id hash or verify
+  15 min, invite 5 per 10 min, counted in an `onRequest` hook on the exact path (a trailing slash
+  included) before the body is parsed or validated, so a request with an invalid body counts too. At most 50 invite workspaces live at once. Every Argon2id hash or verify
   runs through one gate (4 at once, 32 queued). Login attempts are reserved per client key and submitted
   email, known or not, before any hashing: after 5 consecutive failures that pair is locked for 1 min,
   doubling up to 15 min; attempts in flight count against those left, only a wrong password counts, a
   lock is never extended while active, and a success clears the record. Each refusal is a 429 with
   `Retry-After`, and every limiter map holds at most 10,000 keys. The hard bounds (invite cap, hashing
-  gate, snapshot budget) do not depend on client identity.
+  gate, invite import gate, snapshot budget) do not depend on client identity.
 - The client key is the socket peer. `AEION_TRUSTED_PROXY_HOPS` (a non-negative integer, default 0;
   anything invalid is 0) counts the reverse proxies in front of Next that append to `X-Forwarded-For`;
   Next itself never appends. Only when it is above 0 and the peer is loopback is the entry at
@@ -92,7 +93,8 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
   sheets to clean validated cards after release sign-off.
 - No plaintext API key or GitHub token is returned in any HTTP response or error message.
 - The API listens with `reusePort: false` (Elysia shares the port by default): a second instance on a
-  taken port fails instead of silently splitting requests with a stale one.
+  taken port fails instead of silently splitting requests with a stale one. It refuses a request body
+  over 106 MiB itself (`maxRequestBodySize`); the web proxy forwards at most 105 MiB on every route.
 - Elysia's own errors keep their codes (404, 422, 400); only programming errors become 500. A card that
   is archived or belongs to a sealed release is refused with 409, and so is a review request before both
   the swarm and the owner are satisfied; editing a card or withdrawing the owner's satisfaction demotes a
@@ -121,7 +123,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (53 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (54 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope
