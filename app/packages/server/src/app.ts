@@ -47,6 +47,7 @@ import {
   validateAxiom03Spec,
 } from "./axiom/compiler.ts";
 import { onInviteWorkspaceDestroyed, ReleaseNotActiveError, StoreRepository } from "./db/repository.ts";
+import { parseRequestBody } from "./http/body-policy.ts";
 import {
   buildFeatureMarkdown,
   buildObservabilityBundle,
@@ -91,7 +92,14 @@ function validationMessage(err: unknown): string {
 function mapErrorStatus(err: unknown, code?: string | number): { status: number; message: string } {
   if (code === "NOT_FOUND") return { status: 404, message: "Not found." };
   if (code === "VALIDATION") return { status: 422, message: validationMessage(err) };
-  if (code === "PARSE") return { status: 400, message: "Request body could not be parsed." };
+  if (code === "PARSE") {
+    // The body policy's own refusals (415, 413) reach here wrapped in Elysia's parse error.
+    const cause = err instanceof Error ? err.cause : undefined;
+    if (cause instanceof UnsupportedMediaTypeError || cause instanceof PayloadTooLargeError) {
+      return { status: cause.status, message: cause.message };
+    }
+    return { status: 400, message: "Request body could not be parsed." };
+  }
   // A programming error is ours, not the caller's: answer 500 without its internals.
   if (err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError) {
     console.error(err);
@@ -305,6 +313,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
     const limiter = PRE_AUTH_LIMITS.get(new URL(request.url).pathname.replace(/\/+$/, ""));
     limiter?.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
   })
+  // One body policy for every route below, before any session check or validation: JSON only, 1 MiB.
+  .onParse(({ request }) => parseRequestBody(request))
   // Health & System Capabilities
   .get("/api/health", async () => {
     const openshell = await probeOpenShellRuntime();
