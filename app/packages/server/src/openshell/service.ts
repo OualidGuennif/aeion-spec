@@ -80,9 +80,20 @@ function dropSnapshot(projectId: string): void {
   snapshotRegistry.delete(projectId);
 }
 
-// Admission estimate of one import's raw bytes (MAX_EXPANDED_BYTES in app/openshell/quarantine.py), not an
-// upper bound on what it keeps: re-encoded text can grow; the check in keepInviteSnapshot is the hard bound.
-export const MAX_IMPORT_KEPT_BYTES = 250 * 1024 * 1024;
+const MIB = 1024 * 1024;
+
+// The most an invite import's helper may write to stdout; the helper stops itself first, at its share.
+export const MAX_INVITE_IMPORT_OUTPUT_BYTES = 40 * MIB;
+// Left out of the helper's share for the result's counts, digest and at most 100 rejected entries.
+const HELPER_METADATA_BYTES = 1 * MIB;
+const MAX_HELPER_STDERR_BYTES = 1 * MIB;
+
+// The RAM one invite import can hold at its peak, with the output cap C. While the helper runs, it holds
+// at most 4 bytes per kept character (CPython str; every character costs at least 1 output byte) and the
+// server the stdout read so far (C). Once it exits, the server holds the decoded text (2C, UTF-16) and
+// the parsed files (2C). 48 MiB covers the interpreter, one file being scrubbed and the output chunks.
+// Two invite imports in flight still fit the budget.
+export const INVITE_IMPORT_PEAK_BYTES = 5 * MAX_INVITE_IMPORT_OUTPUT_BYTES + 48 * MIB;
 let inviteImportBytesReserved = 0;
 
 export function inviteImportBytesReservedNow(): number {
@@ -96,15 +107,22 @@ export interface ImportReservation {
 }
 
 /**
- * Reserves an import's worst-case kept size before its helper starts; throws TooManyRequestsError
- * when kept snapshots, other reservations and this one would pass the budget.
+ * Reserves an import's peak RAM for `projectId` before its helper starts. When kept snapshots, other
+ * reservations and this one would pass the budget, the project's own kept snapshot is released first if
+ * that makes room; otherwise throws TooManyRequestsError and changes nothing.
  */
-export function reserveInviteImport(): ImportReservation {
-  if (inviteSnapshotBytesUsed + inviteImportBytesReserved + MAX_IMPORT_KEPT_BYTES > INVITE_SNAPSHOT_BUDGET_BYTES) {
-    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+export function reserveInviteImport(projectId: string): ImportReservation {
+  const free = INVITE_SNAPSHOT_BUDGET_BYTES - inviteSnapshotBytesUsed - inviteImportBytesReserved;
+  if (free < INVITE_IMPORT_PEAK_BYTES) {
+    const ownBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
+    if (free + ownBytes < INVITE_IMPORT_PEAK_BYTES) {
+      throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+    }
+    // A kept snapshot stays in RAM while the import runs, so it counts as free only once released.
+    dropSnapshot(projectId);
   }
-  inviteImportBytesReserved += MAX_IMPORT_KEPT_BYTES;
-  return { bytes: MAX_IMPORT_KEPT_BYTES, open: true };
+  inviteImportBytesReserved += INVITE_IMPORT_PEAK_BYTES;
+  return { bytes: INVITE_IMPORT_PEAK_BYTES, open: true };
 }
 
 export function releaseInviteImport(reservation: ImportReservation | null): void {
@@ -135,9 +153,45 @@ export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry, rese
 // The GitHub clone alone may take 90 s; the walk and the scrub get the rest.
 const HELPER_TIMEOUT_MS = 180_000;
 
+/**
+ * Reads a helper's output as UTF-8, at most `maxBytes`. Past that it calls `onOverflow` (the caller
+ * stops the helper), cancels the stream and throws PayloadTooLargeError.
+ */
+export async function readHelperOutput(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  onOverflow: () => void,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        onOverflow();
+        await reader.cancel().catch(() => undefined);
+        throw new PayloadTooLargeError(
+          `OpenShell helper output exceeds the ${maxBytes / MIB} MiB limit; nothing was kept.`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = Buffer.concat(chunks, total);
+  // The chunks go before decoding, so the bytes are held once while the text is built.
+  chunks.length = 0;
+  return joined.toString("utf8");
+}
+
 async function runPythonScript<T>(
   script: string,
   payload: Record<string, unknown>,
+  maxStdoutBytes = Number.POSITIVE_INFINITY,
 ): Promise<T> {
   const proc = Bun.spawn([PYTHON_BIN, script], {
     stdin: "pipe",
@@ -152,11 +206,24 @@ async function runPythonScript<T>(
     timedOut = true;
     proc.kill();
   }, HELPER_TIMEOUT_MS);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]).finally(() => clearTimeout(deadline));
+  const stopHelper = () => proc.kill();
+  let stdout: string;
+  let stderr: string;
+  let code: number;
+  try {
+    [stdout, stderr, code] = await Promise.all([
+      readHelperOutput(proc.stdout, maxStdoutBytes, stopHelper),
+      readHelperOutput(proc.stderr, MAX_HELPER_STDERR_BYTES, stopHelper),
+      proc.exited,
+    ]);
+  } catch (err) {
+    // An output past its cap fails the run; the helper is gone before the error leaves.
+    proc.kill();
+    await proc.exited;
+    throw err;
+  } finally {
+    clearTimeout(deadline);
+  }
   if (timedOut) {
     throw new Error(`OpenShell helper stopped after ${HELPER_TIMEOUT_MS / 1000} s.`);
   }
@@ -234,19 +301,26 @@ export async function ingestUploadedArchive(params: {
     throw new PayloadTooLargeError("Archive exceeds strict 100 MiB ceiling.");
   }
   // Reserve before the quarantine helper runs; a full budget refuses here.
+  const invite = params.sessionMode === "invite";
   const ownReservation =
-    params.reservation === undefined && params.sessionMode === "invite" ? reserveInviteImport() : null;
+    params.reservation === undefined && invite ? reserveInviteImport(params.projectId) : null;
   try {
     const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
     try {
       const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
       const tempArchive = join(tempDir, safeName);
       writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-      const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-        action: "quarantine_archive",
-        archivePath: tempArchive,
-        filename: safeName,
-      });
+      // An invite import's output is capped on both sides, so its peak stays within its reservation.
+      const q = await runPythonScript<QuarantineResult>(
+        QUARANTINE_PY,
+        {
+          action: "quarantine_archive",
+          archivePath: tempArchive,
+          filename: safeName,
+          maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
+        },
+        invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
+      );
       return await registerQuarantinedSource({
         projectId: params.projectId,
         sessionMode: params.sessionMode,
@@ -272,16 +346,23 @@ export async function ingestGithubSource(params: {
   githubToken?: string;
 }): Promise<OpenShellScanSummary> {
   // Reserve before the clone runs; a full budget refuses here.
-  const reservation = params.sessionMode === "invite" ? reserveInviteImport() : null;
+  const invite = params.sessionMode === "invite";
+  const reservation = invite ? reserveInviteImport(params.projectId) : null;
   try {
     if (params.githubToken) {
       await verifyGithubTokenScope(params.repoUrl, params.githubToken);
     }
-    const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-      action: "quarantine_github",
-      repoUrl: params.repoUrl,
-      token: params.githubToken ?? null,
-    });
+    // An invite import's output is capped on both sides, so its peak stays within its reservation.
+    const q = await runPythonScript<QuarantineResult>(
+      QUARANTINE_PY,
+      {
+        action: "quarantine_github",
+        repoUrl: params.repoUrl,
+        token: params.githubToken ?? null,
+        maxOutputBytes: invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES - HELPER_METADATA_BYTES : null,
+      },
+      invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
+    );
     return await registerQuarantinedSource({
       projectId: params.projectId,
       sessionMode: params.sessionMode,

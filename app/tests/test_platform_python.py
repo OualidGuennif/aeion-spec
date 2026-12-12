@@ -69,6 +69,75 @@ class PlatformPythonTests(unittest.TestCase):
         self.assertEqual(res["fileCount"], 2)
         self.assertIn("a/link.txt: symlink rejected", res["rejectedEntries"])
 
+    def _load_quarantine(self):
+        spec = importlib.util.spec_from_file_location("aeion_quarantine", QUARANTINE_PY)
+        quarantine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(quarantine)
+        return quarantine
+
+    def _write_text_zip(self, tmp: str, count: int) -> Path:
+        zpath = Path(tmp) / "texts.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            for i in range(count):
+                zf.writestr(f"src/file{i}.txt", "line of plain text\n" * 50)
+        return zpath
+
+    def test_quarantine_stops_past_the_output_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = self._write_text_zip(tmp, 20)
+            payload = {"action": "quarantine_archive", "archivePath": str(zpath), "filename": "texts.zip"}
+            # Twenty files of about 950 bytes each pass a 4,000-byte limit.
+            code, res = self._run_py(QUARANTINE_PY, {**payload, "maxOutputBytes": 4_000})
+            self.assertEqual(code, 1)
+            self.assertIn("text limit for this session", res["error"])
+            self.assertNotIn("files", res)
+
+            code, res = self._run_py(QUARANTINE_PY, {**payload, "maxOutputBytes": 1024 * 1024})
+            self.assertEqual(code, 0)
+            self.assertEqual(res["fileCount"], 20)
+
+    def test_quarantine_refuses_an_invalid_output_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = self._write_text_zip(tmp, 1)
+            payload = {"action": "quarantine_archive", "archivePath": str(zpath), "filename": "texts.zip"}
+            for bad in (0, -1, "1000", True, 1.5):
+                code, res = self._run_py(QUARANTINE_PY, {**payload, "maxOutputBytes": bad})
+                self.assertEqual(code, 1, bad)
+                self.assertIn("maxOutputBytes", res["error"])
+
+    def test_entry_output_bytes_match_the_written_json(self) -> None:
+        quarantine = self._load_quarantine()
+        controls = "".join(chr(c) for c in range(0x20))
+        cases = [
+            ("plain.txt", "hello"),
+            ('dir/"quoted"\\name.txt', 'say "hi" \\ back\\slash'),
+            ("ctl\tname\n.txt", controls * 3),
+            ("ünïcödé/日本.txt", "naïve café — 日本語   \x7f"),
+            ("astral/🎉.txt", "emoji 🎉🚀 and 𝔘𝔫𝔦𝔠𝔬𝔡𝔢 " + controls),
+            ("empty.txt", ""),
+        ]
+        for key, value in cases:
+            expected = (
+                len(json.dumps(key, ensure_ascii=False).encode())
+                + len(json.dumps(value, ensure_ascii=False).encode())
+                + 4
+            )
+            actual = quarantine._entry_output_bytes(key, value, len(value.encode()))
+            self.assertEqual(actual, expected, key)
+        # The per-entry counts add up to at least the written result's "files" object.
+        files = dict(cases)
+        written = len(json.dumps({"files": files}, ensure_ascii=False).encode())
+        counted = sum(quarantine._entry_output_bytes(k, v, len(v.encode())) for k, v in cases)
+        self.assertGreaterEqual(counted + len('{"files": {}}'), written)
+
+    def test_rejected_entries_are_bounded_in_count_and_length(self) -> None:
+        quarantine = self._load_quarantine()
+        rejected = [f"{'n' * 1000}{i}: unsafe or traversal path" for i in range(150)]
+        res = quarantine._finalize_snapshot({}, rejected, 0, 0)
+        self.assertEqual(len(res["rejectedEntries"]), 100)
+        self.assertTrue(all(len(entry) == 300 for entry in res["rejectedEntries"]))
+        self.assertEqual(res["rejectedEntries"][0], rejected[0][:300])
+
     def test_axiom03_engine_validates_strict_spec_and_rejects_broken_release_bump(self) -> None:
         base_spec = {
             "format": "axiomspec/0.3",

@@ -31,6 +31,21 @@ export function readTrustedProxyHops(raw: string | undefined): number {
   return Number.isSafeInteger(hops) ? hops : 0;
 }
 
+/**
+ * The startup warning for AEION_TRUSTED_PROXY_HOPS, one line, or null when it is above 0. At 0 the
+ * per-client limits cannot tell apart the clients that reach the API through the local Next.
+ */
+export function trustedProxyHopsNotice(raw: string | undefined): string | null {
+  if (readTrustedProxyHops(raw) > 0) return null;
+  const effect =
+    "pre-auth rate limits key on the socket peer, so requests arriving through the local Next proxy share one bucket per endpoint; " +
+    "set AEION_TRUSTED_PROXY_HOPS=1 behind one reverse proxy that appends to X-Forwarded-For.";
+  const text = raw?.trim() ?? "";
+  if (/^0*$/.test(text)) return `[aeion-spec] AEION_TRUSTED_PROXY_HOPS is 0: ${effect}`;
+  // JSON quoting keeps the echoed value on one line.
+  return `[aeion-spec] AEION_TRUSTED_PROXY_HOPS=${JSON.stringify(text.slice(0, 40))} is not a non-negative integer; it was ignored and treated as 0: ${effect}`;
+}
+
 // Reverse proxies in front of Next that append to X-Forwarded-For; Next itself never appends.
 let trustedProxyHops = readTrustedProxyHops(process.env.AEION_TRUSTED_PROXY_HOPS);
 

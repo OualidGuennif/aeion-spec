@@ -9,8 +9,10 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 - Bounded the pre-auth endpoints with per-client rate limits (`429` + `Retry-After`), a login backoff
   per client and email, a 50-workspace invite cap, a concurrency limit on password hashing
   (`app/packages/server/src/auth/limits.ts`) and a 512 MiB invite snapshot budget, enforced when a
-  result is kept, with per-import memory reservations for admission; forwarded addresses count only
-  behind `AEION_TRUSTED_PROXY_HOPS` configured proxies.
+  result is kept, with per-import reservations sized to an import's transient peak under a 40 MiB
+  invite output cap enforced by the helper and on its stdout (`413`); a re-import is admitted by
+  releasing the project's own snapshot when that makes room. Forwarded addresses count only behind
+  `AEION_TRUSTED_PROXY_HOPS` configured proxies, and the API warns once at startup when that is 0.
 
 ## [0.2.4] - 2026-11-18
 

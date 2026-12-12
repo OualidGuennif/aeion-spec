@@ -83,7 +83,9 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
   Next itself never appends. Only when it is above 0 and the peer is loopback is the entry at
   `length - hops` (written by the outermost trusted proxy) used instead; a shorter header falls back to
   the peer. With the default 0, every request through the local Next shares one bucket per endpoint
-  (fail closed); a deployment behind one reverse proxy sets `AEION_TRUSTED_PROXY_HOPS=1`.
+  (fail closed), and the API logs one warning line at startup saying so (an invalid value is named
+  as ignored); a deployment behind one reverse proxy that appends to `X-Forwarded-For` sets
+  `AEION_TRUSTED_PROXY_HOPS=1`.
 - Vault secrets are wrapped with per-user DEKs via AES-256-GCM + HKDF-SHA256 + AAD binding (`userId`,
   `keyId`, `purpose`, `provider`) and buffer zeroization; a GCM tag must be the full 16 bytes.
 - Every sealed release compiles cumulatively across prior sealed releases while allowing active Kanban
@@ -119,7 +121,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (46 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (53 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope

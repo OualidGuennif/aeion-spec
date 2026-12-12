@@ -63,12 +63,22 @@ files in RAM only; registered projects get read-only (`0444`) files under
 - Logging out of an invite session or its expiry clears that session's snapshots, and an import that
   finishes after its invite session ended is refused instead of kept in RAM with no owner.
 - A quarantine or sandbox helper that runs past 180 s is killed and the import fails.
+- An invite import's result is capped at 40 MiB of JSON output. The helper gets the cap less 1 MiB
+  for metadata as `maxOutputBytes`, counts each kept file's exact output bytes and stops with an error
+  past it; the server reads at most 40 MiB of its stdout (and 1 MiB of stderr), and past that kills
+  the helper and answers 413. Rejected entries are cut to 300 characters. Without `maxOutputBytes`
+  (authenticated imports) the helper is unbounded as before.
 - All invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
-  contents), enforced when a result is kept. Reservations only admit: before its helper starts, an
-  invite import reserves 250 MiB (the raw expanded-size ceiling) and is refused with 429 when kept
-  snapshots, other reservations and its own would pass the budget, so at most two invite imports run
-  at once; an upload reserves before its body is read. The reservation is released however the import
-  ends. At keep time the real bytes (re-encoded text can exceed the raw size), net of the project's
+  contents), enforced when a result is kept. Before its helper starts, an invite import reserves its
+  transient peak, 248 MiB: 5 times the output cap (the helper's text at up to 4 bytes per character
+  plus the stdout read so far, then the decoded text and the parsed files at 2 bytes per character
+  each) plus 48 MiB for the interpreter, one file being scrubbed and the output chunks. It is
+  refused with 429 when kept snapshots, other reservations and its own would pass the budget, so at
+  most two invite imports run at once; an upload reserves before its body is read, and the body
+  itself is bounded separately by the 100 MiB ceiling. When only releasing the project's own kept
+  snapshot makes room, a re-import releases it first and is admitted (if it then fails, the project
+  has no snapshot until its next import); otherwise the snapshot stays until the new one is kept. The
+  reservation is released however the import ends. At keep time the real bytes, net of the project's
   replaced snapshot, plus other imports' reservations must fit the budget, or the import is refused
   with 429, nothing is kept and the previous snapshot stays; a result within its reservation always
   fits. Replacement, logout and expiry release the kept bytes.

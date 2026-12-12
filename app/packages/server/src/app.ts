@@ -487,8 +487,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       set.status = 413;
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
-    // An invite import reserves its worst-case RAM before the body is read; refused when the budget is full.
-    const reservation = ctx.user.mode === "invite" ? reserveInviteImport() : null;
+    // An invite import reserves its peak RAM before the body is read; refused when the budget is full.
+    const reservation = ctx.user.mode === "invite" ? reserveInviteImport(project.id) : null;
     try {
       const form = await request.formData();
       const file = form.get("archive");

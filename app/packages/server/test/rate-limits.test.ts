@@ -18,6 +18,7 @@ import {
   readTrustedProxyHops,
   resetAuthLimitsForTests,
   TooManyRequestsError,
+  trustedProxyHopsNotice,
 } from "../src/auth/limits.ts";
 import { loginUser, UnauthorizedError } from "../src/auth/service.ts";
 import { createInviteWorkspace, getInviteCount, MAX_ACTIVE_INVITES } from "../src/db/repository.ts";
@@ -25,11 +26,15 @@ import {
   clearInviteSandboxes,
   ingestGithubSource,
   ingestUploadedArchive,
+  INVITE_IMPORT_PEAK_BYTES,
+  INVITE_SNAPSHOT_BUDGET_BYTES,
   inviteImportBytesReservedNow,
   inviteSnapshotBytes,
   keepInviteSnapshot,
   listSandboxFiles,
-  MAX_IMPORT_KEPT_BYTES,
+  MAX_INVITE_IMPORT_OUTPUT_BYTES,
+  PayloadTooLargeError,
+  readHelperOutput,
   releaseInviteImport,
   reserveInviteImport,
 } from "../src/openshell/service.ts";
@@ -134,6 +139,24 @@ describe("Per-client limits on pre-auth endpoints", () => {
     for (const bad of ["-1", "1.5", "abc", "1e3", "0x1", "99999999999999999999"]) {
       expect(readTrustedProxyHops(bad)).toBe(0);
     }
+  });
+
+  test("a hops value of 0 gives one startup warning line; an invalid one says it was ignored", () => {
+    for (const unset of [undefined, "", "0"]) {
+      const notice = trustedProxyHopsNotice(unset);
+      expect(notice).toContain("AEION_TRUSTED_PROXY_HOPS is 0");
+      expect(notice).toContain("share one bucket per endpoint");
+      expect(notice).toContain("AEION_TRUSTED_PROXY_HOPS=1");
+      expect(notice).not.toContain("\n");
+    }
+    for (const bad of ["abc", "-1"]) {
+      const notice = trustedProxyHopsNotice(bad);
+      expect(notice).toContain("ignored and treated as 0");
+      expect(notice).toContain("share one bucket per endpoint");
+      expect(notice).not.toContain("\n");
+    }
+    expect(trustedProxyHopsNotice("1")).toBeNull();
+    expect(trustedProxyHopsNotice("2")).toBeNull();
   });
 
   test("the limiter and backoff key maps stay bounded under many distinct keys", () => {
@@ -333,11 +356,11 @@ describe("Invite snapshot RAM budget", () => {
 
   test("two reservations fill the budget and a third import is refused before any helper runs", async () => {
     const reservedBase = inviteImportBytesReservedNow();
-    const first = reserveInviteImport();
-    const second = reserveInviteImport();
+    const first = reserveInviteImport("proj_reserve_first");
+    const second = reserveInviteImport("proj_reserve_second");
     try {
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * MAX_IMPORT_KEPT_BYTES);
-      expect(() => reserveInviteImport()).toThrow(TooManyRequestsError);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * INVITE_IMPORT_PEAK_BYTES);
+      expect(() => reserveInviteImport("proj_reserve_full")).toThrow(TooManyRequestsError);
       // A 429 here means the refusal came first: a helper run would fail on these inputs in another way.
       await expect(
         ingestUploadedArchive({
@@ -401,14 +424,14 @@ describe("Invite snapshot RAM budget", () => {
     const usedBase = inviteSnapshotBytes();
     const reservedBase = inviteImportBytesReservedNow();
     try {
-      keepInviteSnapshot("proj_over_a", entry({ "a.txt": "x".repeat(95) }), reserveInviteImport());
-      const other = reserveInviteImport();
-      const mine = reserveInviteImport();
+      keepInviteSnapshot("proj_over_a", entry({ "a.txt": "x".repeat(95) }), reserveInviteImport("proj_over_a"));
+      const other = reserveInviteImport("proj_over_other");
+      const mine = reserveInviteImport("proj_over_a");
       try {
-        // 270 MiB is more than the 250 MiB reserved, and with the other 250 MiB it passes 512 MiB.
+        // 270 MiB is more than the 248 MiB reserved, and with the other 248 MiB it passes 512 MiB.
         expect(() => keepInviteSnapshot("proj_over_a", entry(files(270)), mine)).toThrow(TooManyRequestsError);
         expect(mine.open).toBe(false);
-        expect(inviteImportBytesReservedNow()).toBe(reservedBase + MAX_IMPORT_KEPT_BYTES);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
         expect(inviteSnapshotBytes()).toBe(usedBase + 100);
         expect(listSandboxFiles("proj_over_a")).toEqual(["a.txt"]);
       } finally {
@@ -425,21 +448,21 @@ describe("Invite snapshot RAM budget", () => {
   test("a result within its reservation is kept even when other reservations fill the rest", () => {
     const owner = `inv_sess_within_${crypto.randomUUID()}`;
     const mib = "x".repeat(1024 * 1024);
-    // 249 files of 1 MiB plus their short paths stay under the 250 MiB reservation.
-    const fileMap = Object.fromEntries(Array.from({ length: 249 }, (_, i) => [`f${i}.txt`, mib]));
+    // 247 files of 1 MiB plus their short paths stay under the 248 MiB reservation.
+    const fileMap = Object.fromEntries(Array.from({ length: 247 }, (_, i) => [`f${i}.txt`, mib]));
     const usedBase = inviteSnapshotBytes();
     const reservedBase = inviteImportBytesReservedNow();
-    const other = reserveInviteImport();
-    const mine = reserveInviteImport();
+    const other = reserveInviteImport("proj_within_other");
+    const mine = reserveInviteImport("proj_within_a");
     try {
-      expect(() => reserveInviteImport()).toThrow(TooManyRequestsError);
+      expect(() => reserveInviteImport("proj_within_third")).toThrow(TooManyRequestsError);
       keepInviteSnapshot(
         "proj_within_a",
         { sessionMode: "invite", ownerSessionId: owner, files: fileMap, summary: {} as OpenShellScanSummary },
         mine,
       );
-      expect(inviteSnapshotBytes()).toBeGreaterThan(usedBase + 249 * 1024 * 1024);
-      expect(inviteImportBytesReservedNow()).toBe(reservedBase + MAX_IMPORT_KEPT_BYTES);
+      expect(inviteSnapshotBytes()).toBeGreaterThan(usedBase + 247 * 1024 * 1024);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
     } finally {
       releaseInviteImport(other);
       clearInviteSandboxes(owner);
@@ -460,7 +483,7 @@ describe("Invite snapshot RAM budget", () => {
     const usedBase = inviteSnapshotBytes();
     const reservedBase = inviteImportBytesReservedNow();
     try {
-      const first = reserveInviteImport();
+      const first = reserveInviteImport("proj_budget_a");
       // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100.
       keepInviteSnapshot("proj_budget_a", entry("x".repeat(95)), first);
       expect(first.open).toBe(false);
@@ -468,7 +491,7 @@ describe("Invite snapshot RAM budget", () => {
       expect(inviteSnapshotBytes()).toBe(usedBase + 100);
 
       // A replacement counts only its own bytes; UTF-8 bytes, not characters.
-      const second = reserveInviteImport();
+      const second = reserveInviteImport("proj_budget_a");
       keepInviteSnapshot("proj_budget_a", entry("é".repeat(72) + "x"), second);
       expect(inviteSnapshotBytes()).toBe(usedBase + 150);
       expect(inviteImportBytesReservedNow()).toBe(reservedBase);
@@ -478,5 +501,138 @@ describe("Invite snapshot RAM budget", () => {
     }
     expect(inviteSnapshotBytes()).toBe(usedBase);
     expect(listSandboxFiles("proj_budget_a")).toEqual([]);
+  });
+
+  test("the peak reservation covers five output caps, and two imports fit the budget", () => {
+    expect(INVITE_IMPORT_PEAK_BYTES).toBeGreaterThanOrEqual(5 * MAX_INVITE_IMPORT_OUTPUT_BYTES);
+    expect(2 * INVITE_IMPORT_PEAK_BYTES).toBeLessThanOrEqual(INVITE_SNAPSHOT_BUDGET_BYTES);
+  });
+
+  describe("re-import admission", () => {
+    const mib = "x".repeat(1024 * 1024);
+    const filesOf = (count: number) =>
+      Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}.txt`, mib]));
+    const entryFor = (owner: string, files: Record<string, string>) => ({
+      sessionMode: "invite" as const,
+      ownerSessionId: owner,
+      files,
+      summary: {} as OpenShellScanSummary,
+    });
+
+    test("another project is refused while a large snapshot fills the budget; the owner's re-import releases it", () => {
+      const owner = `inv_sess_replace_${crypto.randomUUID()}`;
+      const usedBase = inviteSnapshotBytes();
+      const reservedBase = inviteImportBytesReservedNow();
+      let mine: ReturnType<typeof reserveInviteImport> | null = null;
+      try {
+        // 270 MiB kept leaves less than one peak free.
+        keepInviteSnapshot("proj_replace_p", entryFor(owner, filesOf(270)), reserveInviteImport("proj_replace_p"));
+        const keptBytes = inviteSnapshotBytes() - usedBase;
+        expect(keptBytes).toBeGreaterThan(INVITE_SNAPSHOT_BUDGET_BYTES - INVITE_IMPORT_PEAK_BYTES);
+
+        expect(() => reserveInviteImport("proj_replace_q")).toThrow(TooManyRequestsError);
+        expect(inviteSnapshotBytes()).toBe(usedBase + keptBytes);
+        expect(listSandboxFiles("proj_replace_p")).toHaveLength(270);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+
+        mine = reserveInviteImport("proj_replace_p");
+        expect(mine.open).toBe(true);
+        expect(inviteSnapshotBytes()).toBe(usedBase);
+        expect(listSandboxFiles("proj_replace_p")).toEqual([]);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase + INVITE_IMPORT_PEAK_BYTES);
+      } finally {
+        releaseInviteImport(mine);
+        clearInviteSandboxes(owner);
+      }
+      expect(inviteSnapshotBytes()).toBe(usedBase);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+    });
+
+    test("a re-import is refused when releasing the project's snapshot would not make room; the snapshot stays", () => {
+      const owner = `inv_sess_noroom_${crypto.randomUUID()}`;
+      const usedBase = inviteSnapshotBytes();
+      const reservedBase = inviteImportBytesReservedNow();
+      const others: Array<ReturnType<typeof reserveInviteImport>> = [];
+      try {
+        keepInviteSnapshot("proj_noroom_p", entryFor(owner, { "a.txt": "x".repeat(95) }), reserveInviteImport("proj_noroom_p"));
+        others.push(reserveInviteImport("proj_noroom_q"), reserveInviteImport("proj_noroom_r"));
+
+        expect(() => reserveInviteImport("proj_noroom_p")).toThrow(TooManyRequestsError);
+        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
+        expect(listSandboxFiles("proj_noroom_p")).toEqual(["a.txt"]);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * INVITE_IMPORT_PEAK_BYTES);
+      } finally {
+        for (const reservation of others) releaseInviteImport(reservation);
+        clearInviteSandboxes(owner);
+      }
+      expect(inviteSnapshotBytes()).toBe(usedBase);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+    });
+
+    test("a re-import that fits as is keeps the previous snapshot until the new one is kept", () => {
+      const owner = `inv_sess_fits_${crypto.randomUUID()}`;
+      const usedBase = inviteSnapshotBytes();
+      const reservedBase = inviteImportBytesReservedNow();
+      let second: ReturnType<typeof reserveInviteImport> | null = null;
+      try {
+        keepInviteSnapshot("proj_fits_p", entryFor(owner, { "a.txt": "x".repeat(95) }), reserveInviteImport("proj_fits_p"));
+
+        second = reserveInviteImport("proj_fits_p");
+        expect(listSandboxFiles("proj_fits_p")).toEqual(["a.txt"]);
+        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
+
+        keepInviteSnapshot("proj_fits_p", entryFor(owner, { "b.txt": "y".repeat(45) }), second);
+        expect(listSandboxFiles("proj_fits_p")).toEqual(["b.txt"]);
+        expect(inviteSnapshotBytes()).toBe(usedBase + 50);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+      } finally {
+        releaseInviteImport(second);
+        clearInviteSandboxes(owner);
+      }
+      expect(inviteSnapshotBytes()).toBe(usedBase);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+    });
+  });
+});
+
+describe("Bounded helper output", () => {
+  const streamOf = (chunks: Uint8Array[]) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+
+  test("output under the cap is returned whole, a character split across chunks included", async () => {
+    let overflows = 0;
+    const bytes = new TextEncoder().encode('{"a.txt": "café"}');
+    // "é" is two bytes; the split lands between them.
+    const split = bytes.indexOf(0xc3) + 1;
+    const text = await readHelperOutput(streamOf([bytes.slice(0, split), bytes.slice(split)]), bytes.length, () => {
+      overflows += 1;
+    });
+    expect(text).toBe('{"a.txt": "café"}');
+    expect(overflows).toBe(0);
+  });
+
+  test("output past the cap stops the helper once, cancels the stream and is a 413", async () => {
+    let overflows = 0;
+    let cancelled = false;
+    // An endless producer: only the cap ends the read.
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const read = readHelperOutput(endless, 10 * 1024, () => {
+      overflows += 1;
+    });
+    await expect(read).rejects.toBeInstanceOf(PayloadTooLargeError);
+    expect(overflows).toBe(1);
+    expect(cancelled).toBe(true);
   });
 });
