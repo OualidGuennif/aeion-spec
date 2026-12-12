@@ -21,6 +21,7 @@ import type {
   VaultSecretPurpose,
 } from "@aeion-spec/shared";
 import { buildDefaultMixer } from "@aeion-spec/shared";
+import { TooManyRequestsError } from "../auth/limits.ts";
 import {
   getPersistentMasterKey,
   sealSecret,
@@ -173,6 +174,8 @@ interface InviteWorkspace {
 const APP_STATE_DIR = resolve(import.meta.dir, "../../../../.aeion");
 const DEFAULT_DB_FILE = resolve(APP_STATE_DIR, "aeion-spec.db");
 const INVITE_TTL_MS = 2 * 60 * 60 * 1000;
+// Each invite holds its own in-memory database; the cap bounds their total, whoever asks.
+export const MAX_ACTIVE_INVITES = 50;
 
 let persistentDb: Database | null = null;
 const inviteWorkspaces = new Map<string, InviteWorkspace>();
@@ -242,6 +245,7 @@ export function destroyInviteWorkspace(sessionId: string): boolean {
   return true;
 }
 
+// Throws TooManyRequestsError when MAX_ACTIVE_INVITES live invites already exist.
 export function createInviteWorkspace(): {
   rawSessionToken: string;
   builderTokenPlain: string;
@@ -249,6 +253,10 @@ export function createInviteWorkspace(): {
   user: StoredUserRecord;
 } {
   purgeExpiredInvites();
+  // Refuse before allocating anything for the new workspace.
+  if (inviteWorkspaces.size >= MAX_ACTIVE_INVITES) {
+    throw new TooManyRequestsError("Invite capacity reached; try again later or sign in.", 60);
+  }
   const sessionId = `inv_sess_${randomUUID()}`;
   const userId = `inv_usr_${randomUUID()}`;
   const rawSessionToken = `aeion_inv_${randomBytes(32).toString("hex")}`;

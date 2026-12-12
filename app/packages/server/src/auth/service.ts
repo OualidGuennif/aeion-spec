@@ -6,6 +6,7 @@ import {
   destroyInviteWorkspace,
   StoreRepository,
 } from "../db/repository.ts";
+import { loginBackoff, passwordHashGate } from "./limits.ts";
 
 export const SESSION_COOKIE_NAME = "aeion_session";
 
@@ -59,8 +60,14 @@ const PASSWORD_HASH_OPTIONS = { algorithm: "argon2id", memoryCost: 65536, timeCo
 // An unknown email still pays for one verification, so response time does not reveal which emails exist.
 let dummyHashPromise: Promise<string> | null = null;
 function dummyPasswordHash(): Promise<string> {
-  dummyHashPromise ??= Bun.password.hash(crypto.randomUUID(), PASSWORD_HASH_OPTIONS);
-  return dummyHashPromise;
+  if (dummyHashPromise) return dummyHashPromise;
+  const pending = passwordHashGate.run(() => Bun.password.hash(crypto.randomUUID(), PASSWORD_HASH_OPTIONS));
+  dummyHashPromise = pending;
+  // A refusal from a busy gate is not cached; the next login computes it again.
+  pending.catch(() => {
+    if (dummyHashPromise === pending) dummyHashPromise = null;
+  });
+  return pending;
 }
 
 export async function registerUser(input: {
@@ -76,7 +83,7 @@ export async function registerUser(input: {
   if (existing) {
     throw new AuthConflictError("An account with this email already exists.");
   }
-  const passwordHash = await Bun.password.hash(input.password, PASSWORD_HASH_OPTIONS);
+  const passwordHash = await passwordHashGate.run(() => Bun.password.hash(input.password, PASSWORD_HASH_OPTIONS));
   const { user, builderTokenPlain } = StoreRepository.createPersistentUser({
     email: input.email,
     displayName: input.displayName,
@@ -98,18 +105,21 @@ export async function registerUser(input: {
   };
 }
 
+// Throws TooManyRequestsError while the submitted email is locked out, before any hashing.
 export async function loginUser(input: {
   email: string;
   password: string;
 }): Promise<{ rawToken: string; user: SessionUser }> {
+  // A locked email costs no hashing; the lock applies whether or not the account exists.
+  loginBackoff.check(input.email);
   const existing = StoreRepository.findPersistentUserByEmail(input.email);
-  const valid = await Bun.password.verify(
-    input.password,
-    existing?.passwordHash ?? (await dummyPasswordHash()),
-  );
+  const hash = existing?.passwordHash ?? (await dummyPasswordHash());
+  const valid = await passwordHashGate.run(() => Bun.password.verify(input.password, hash));
   if (!existing || !valid) {
+    loginBackoff.recordFailure(input.email);
     throw new UnauthorizedError("Invalid email or password.");
   }
+  loginBackoff.recordSuccess(input.email);
   const { rawToken, session } = StoreRepository.createPersistentSession(
     existing.id,
   );

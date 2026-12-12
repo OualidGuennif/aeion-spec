@@ -16,6 +16,7 @@ import {
   type OpenShellScanSummary,
   type SessionMode,
 } from "@aeion-spec/shared";
+import { TooManyRequestsError } from "../auth/limits.ts";
 import { inviteWorkspaceExists } from "../db/repository.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../../..");
@@ -45,17 +46,65 @@ interface ProbeResult {
   landlockActive: boolean;
 }
 
+interface SnapshotEntry {
+  sessionMode: SessionMode;
+  ownerSessionId: string;
+  files: Record<string, string>;
+  summary: OpenShellScanSummary;
+}
+
 // Volatile in-memory workspace storage keyed by projectId.
 // Used for invite sessions (never persisted to disk) and fast read-only slice queries.
-const snapshotRegistry = new Map<
-  string,
-  {
-    sessionMode: SessionMode;
-    ownerSessionId: string;
-    files: Record<string, string>;
-    summary: OpenShellScanSummary;
+const snapshotRegistry = new Map<string, SnapshotEntry & { bytes: number }>();
+
+// All invite snapshots together stay under one RAM budget, whatever the number of sessions.
+export const INVITE_SNAPSHOT_BUDGET_BYTES = 512 * 1024 * 1024;
+let inviteSnapshotBytesUsed = 0;
+
+export function inviteSnapshotBytes(): number {
+  return inviteSnapshotBytesUsed;
+}
+
+function snapshotBytes(files: Record<string, string>): number {
+  let total = 0;
+  for (const [path, text] of Object.entries(files)) {
+    total += Buffer.byteLength(path, "utf8") + Buffer.byteLength(text, "utf8");
   }
->();
+  return total;
+}
+
+function dropSnapshot(projectId: string): void {
+  const entry = snapshotRegistry.get(projectId);
+  if (!entry) return;
+  inviteSnapshotBytesUsed -= entry.bytes;
+  snapshotRegistry.delete(projectId);
+}
+
+/** Throws TooManyRequestsError when the invite budget is already spent, before any helper starts. */
+export function assertInviteSnapshotRoom(budgetBytes = INVITE_SNAPSHOT_BUDGET_BYTES): void {
+  if (inviteSnapshotBytesUsed >= budgetBytes) {
+    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+  }
+}
+
+/**
+ * Keeps an invite snapshot in RAM, replacing the project's previous one; throws TooManyRequestsError,
+ * keeping nothing new, when the budget minus the replaced entry cannot hold it.
+ */
+export function keepInviteSnapshot(
+  projectId: string,
+  entry: SnapshotEntry,
+  budgetBytes = INVITE_SNAPSHOT_BUDGET_BYTES,
+): void {
+  const bytes = snapshotBytes(entry.files);
+  const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
+  if (inviteSnapshotBytesUsed - replacedBytes + bytes > budgetBytes) {
+    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+  }
+  dropSnapshot(projectId);
+  snapshotRegistry.set(projectId, { ...entry, bytes });
+  inviteSnapshotBytesUsed += bytes;
+}
 
 // The GitHub clone alone may take 90 s; the walk and the scrub get the rest.
 const HELPER_TIMEOUT_MS = 180_000;
@@ -156,6 +205,8 @@ export async function ingestUploadedArchive(params: {
   if (params.archiveBytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new PayloadTooLargeError("Archive exceeds strict 100 MiB ceiling.");
   }
+  // A spent invite budget refuses before the quarantine helper runs.
+  if (params.sessionMode === "invite") assertInviteSnapshotRoom();
   const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
   try {
     const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
@@ -186,6 +237,8 @@ export async function ingestGithubSource(params: {
   repoUrl: string;
   githubToken?: string;
 }): Promise<OpenShellScanSummary> {
+  // A spent invite budget refuses before the clone runs.
+  if (params.sessionMode === "invite") assertInviteSnapshotRoom();
   if (params.githubToken) {
     await verifyGithubTokenScope(params.repoUrl, params.githubToken);
   }
@@ -269,21 +322,21 @@ async function registerQuarantinedSource(params: {
     if (!inviteWorkspaceExists(ownerSessionId)) {
       throw new Error("The invite session ended during the import; nothing was kept.");
     }
-    snapshotRegistry.set(projectId, {
+    keepInviteSnapshot(projectId, {
       sessionMode,
       ownerSessionId,
       files: quarantine.files,
       summary,
     });
   } else {
-    snapshotRegistry.delete(projectId);
+    dropSnapshot(projectId);
   }
   return summary;
 }
 
 export function clearInviteSandboxes(ownerSessionId: string): void {
   for (const [projectId, entry] of snapshotRegistry.entries()) {
-    if (entry.ownerSessionId === ownerSessionId) snapshotRegistry.delete(projectId);
+    if (entry.ownerSessionId === ownerSessionId) dropSnapshot(projectId);
   }
 }
 

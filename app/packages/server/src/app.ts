@@ -39,6 +39,7 @@ import {
   startInviteSession,
   UnauthorizedError,
 } from "./auth/service.ts";
+import { clientKeyFor, clientLimits, TooManyRequestsError } from "./auth/limits.ts";
 import {
   buildAxiom03Document,
   compareAxiom03Releases,
@@ -93,6 +94,7 @@ function mapErrorStatus(err: unknown, code?: string | number): { status: number;
   }
   if (
     err instanceof AuthConflictError ||
+    err instanceof TooManyRequestsError ||
     err instanceof UnauthorizedError ||
     err instanceof ForbiddenError ||
     err instanceof PayloadTooLargeError ||
@@ -279,6 +281,7 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   .onError(({ code, error, set }) => {
     const mapped = mapErrorStatus(error, code);
     set.status = mapped.status;
+    if (error instanceof TooManyRequestsError) set.headers["retry-after"] = String(error.retryAfterSeconds);
     return { error: mapped.message };
   })
   // Health & System Capabilities
@@ -300,7 +303,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   // Auth + Dual Persistence Modes (Authenticated vs RAM-Only Invite Mode)
   .post(
     "/api/auth/register",
-    async ({ body, set }) => {
+    async ({ body, request, server, set }) => {
+      clientLimits.register.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
       const res = await registerUser(body);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
@@ -316,7 +320,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   )
   .post(
     "/api/auth/login",
-    async ({ body, set }) => {
+    async ({ body, request, server, set }) => {
+      clientLimits.login.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
       const res = await loginUser(body);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
@@ -326,7 +331,8 @@ export const app = new Elysia({ name: "aeion-spec-api" })
     },
     { body: LoginBodySchema },
   )
-  .post("/api/auth/invite", ({ set }) => {
+  .post("/api/auth/invite", ({ request, server, set }) => {
+    clientLimits.invite.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
     const res = startInviteSession();
     set.headers["set-cookie"] = buildSessionCookieHeader(
       res.rawToken,

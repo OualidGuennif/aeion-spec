@@ -5,7 +5,7 @@ process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
 process.env.AEION_SKIP_GITHUB_API = "1";
 
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,9 +18,15 @@ import { buildFeatureMarkdown, validateObservabilityMarkdown } from "../src/obse
 import { buildGoldfishPrompt, checkSubmission, formatFlueFailure, readReviewVerdict } from "../src/relay/flue-runner.ts";
 import { invalidateReview } from "../src/tableau/orchestrator.ts";
 import { forwardApiRequest } from "../../web/src/lib/proxy.ts";
+import { resetAuthLimitsForTests } from "../src/auth/limits.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..");
 const PYTHON_BIN = resolve(REPO_ROOT, ".venv/bin/python");
+
+// Every test registers a user from one client key; the register window must not carry over.
+beforeEach(() => {
+  resetAuthLimitsForTests();
+});
 
 async function call(
   path: string,

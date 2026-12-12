@@ -14,6 +14,8 @@ sources:
     title: "Elysia REST, SSE, Vault, Tableau, Release Seal, and Builder API routes"
   - resource: ../../app/packages/server/src/auth/service.ts
     title: "Argon2id auth, CSRF double-submit protection, and volatile Invite Mode"
+  - resource: ../../app/packages/server/src/auth/limits.ts
+    title: "Pre-auth rate limits, per-email login backoff and the password hashing gate"
   - resource: ../../app/packages/server/src/db/repository.ts
     title: "SQLite persistent and volatile in-memory repositories"
   - resource: ../../app/packages/server/src/vault/crypto.ts
@@ -32,6 +34,8 @@ sources:
     title: "Bun vault, auth, invite, OpenShell, E2E release seal, and relay tests"
   - resource: ../../app/packages/server/test/review-fixes.test.ts
     title: "Review fixes: fail-closed review, card gates, seal, slug and vault purpose tests"
+  - resource: ../../app/packages/server/test/rate-limits.test.ts
+    title: "Pre-auth limits, invite cap, login backoff, hashing gate and snapshot budget tests"
   - resource: ../../app/tests/test_platform_python.py
     title: "Python quarantine & AxiomSpec 0.3 contract tests"
 ---
@@ -66,6 +70,13 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
 
 - Auth uses Argon2id hashes (`Bun.password`) and CSRF-guarded HttpOnly cookies; Invite Mode wipes all
   in-memory projects, vault secrets, and interviews cleanly on logout or TTL expiry.
+- The pre-auth endpoints are bounded. Per client (best effort, keyed by the rightmost `X-Forwarded-For`
+  entry, else the socket peer): login 10/min, register 5 per 15 min, invite 5 per 10 min. At most 50
+  invite workspaces live at once. Every Argon2id hash or verify runs through one gate (4 at once, 32
+  queued). After 5 consecutive failed logins for a submitted email, known or not, that email is locked
+  for 1 min, doubling up to 15 min, checked before any hashing; a success resets it. Each refusal is a
+  429 with `Retry-After`, and every limiter map holds at most 10,000 keys. The hard bounds (invite cap,
+  hashing gate, snapshot budget) do not depend on client identity.
 - Vault secrets are wrapped with per-user DEKs via AES-256-GCM + HKDF-SHA256 + AAD binding (`userId`,
   `keyId`, `purpose`, `provider`) and buffer zeroization; a GCM tag must be the full 16 bytes.
 - Every sealed release compiles cumulatively across prior sealed releases while allowing active Kanban
@@ -101,7 +112,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (28 tests, including `review-fixes.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (37 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope
