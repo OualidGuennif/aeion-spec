@@ -6,6 +6,8 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-12
+
 - Every API route except the archive upload now accepts only `application/json` request bodies
   (`415` otherwise) of at most 1 MiB (`413` past it), checked as the body streams and before the
   session is checked or the body validated; a body without a content type is not read, as before.
