@@ -19,8 +19,9 @@ dates them at release time. Spec: knowledge/policies/engineering.md
   kept, slot released) and within 106 MiB even through `app.handle` (`413`). The per-import bound stays
   about 0.8 GiB, and queued uploads hold no body bytes (Bun applies backpressure), so invite RAM stays
   within about 1.3 GiB. Kept invite snapshots count against the 512 MiB budget at their in-memory size
-  (1 byte per character when no character is above U+00FF, otherwise 2 per code unit) instead of UTF-8
-  bytes, and a failed helper whose output does not parse ends in a plain import failure (`400`).
+  instead of UTF-8 bytes: 2 bytes per code unit for every string of a result whose helper output held
+  any non-ASCII character (Bun then decodes it as UTF-16), otherwise 1 per character for a Latin-1
+  string. A failed helper whose output does not parse ends in a plain import failure (`400`).
 
 ## [0.2.4] - 2026-11-18
 

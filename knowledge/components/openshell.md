@@ -105,12 +105,17 @@ files in RAM only; registered projects get read-only (`0444`) files under
   100 MiB upload to a handler that waits 5 s before reading raised the server's RSS by about 5 MiB
   during the wait, through `Bun.serve` and through an Elysia route alike, and by about 100 MiB only
   once parsed. The four waiting imports therefore add no body bytes to the bound above.
-- All kept invite snapshots together stay within a 512 MiB budget, counted at their in-memory size:
-  each kept path and content string counts 1 byte per character when none of its characters is above
-  U+00FF (JavaScriptCore stores it as Latin-1), and 2 bytes per UTF-16 code unit otherwise, since one
-  such character makes the engine store the whole string at that width. User-visible sizes (summary
-  fields, file listings) are unchanged. The budget is checked when a result is kept, net of the
-  project's snapshot it replaces: a smaller
+- All kept invite snapshots together stay within a 512 MiB budget, counted at their in-memory size.
+  Bun decodes the helper's UTF-8 output to a 1-byte string only when all of it is ASCII; one other
+  character, even a Latin-1 one, makes the whole text UTF-16, and every string parsed from it is then
+  kept at 2 bytes per code unit, ASCII ones included. Measured with Bun 1.4.4: a 50 M-character ASCII
+  value took 48.6 MiB parsed from an ASCII text and 96.7 MiB when the same text also held one `é` or
+  `€`. So when the helper's decoded output has any non-ASCII character, every kept path and content
+  of that result counts 2 bytes per UTF-16 code unit; otherwise each string counts 1 byte per
+  character, or 2 per code unit if it has a character above U+00FF (JavaScriptCore stores a string
+  as Latin-1 only when none is). Most real sources hold some non-ASCII text, so most results count
+  double. User-visible sizes (summary fields, file listings) are unchanged. The budget is checked
+  when a result is kept, net of the project's snapshot it replaces: a smaller
   re-import is kept even when the budget is nearly full, and a result past it is refused with 429,
   nothing is kept and the previous snapshot stays. A previous snapshot is never released ahead of
   time, so a failed import leaves the project's snapshot and stored summary as they were.

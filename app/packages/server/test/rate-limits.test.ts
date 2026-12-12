@@ -498,11 +498,12 @@ describe("Invite snapshot budget at keep time", () => {
   const mib = "x".repeat(1024 * 1024);
   const filesOf = (count: number, prefix = "f") =>
     Object.fromEntries(Array.from({ length: count }, (_, i) => [`${prefix}${i}.txt`, mib]));
-  const entryFor = (owner: string, files: Record<string, string>) => ({
+  const entryFor = (owner: string, files: Record<string, string>, utf16Text = false) => ({
     sessionMode: "invite" as const,
     ownerSessionId: owner,
     files,
     summary: {} as OpenShellScanSummary,
+    utf16Text,
   });
 
   // Keeps 270 MiB for one project and fills the budget with another, leaving less than 1 MiB free.
@@ -550,12 +551,12 @@ describe("Invite snapshot budget at keep time", () => {
   test("kept paths and contents count at their in-memory size, not their UTF-8 size", () => {
     const usedBase = inviteSnapshotBytes();
     const owner = `inv_sess_width_${crypto.randomUUID()}`;
-    const keptBytes = (files: Record<string, string>) => {
-      keepInviteSnapshot("proj_width", entryFor(owner, files));
+    const keptBytes = (files: Record<string, string>, utf16Text = false) => {
+      keepInviteSnapshot("proj_width", entryFor(owner, files, utf16Text));
       return inviteSnapshotBytes() - usedBase;
     };
     try {
-      // ASCII: 1 byte per character.
+      // From a result whose text was ASCII only, each string counts on its own. ASCII: 1 byte per character.
       expect(keptBytes({ "a.txt": "x".repeat(100) })).toBe(5 + 100);
       // Latin-1 accents stay 1 byte per character, though each is 2 bytes of UTF-8.
       expect(keptBytes({ "é.txt": "é".repeat(100) })).toBe(5 + 100);
@@ -563,6 +564,8 @@ describe("Invite snapshot budget at keep time", () => {
       expect(keptBytes({ "a.txt": `${"x".repeat(99)}€` })).toBe(5 + 2 * 100);
       // An astral character is two code units; a wide path counts on its own.
       expect(keptBytes({ "€.txt": `${"x".repeat(98)}😀` })).toBe(2 * 5 + 2 * 100);
+      // From a result decoded as UTF-16, every string counts 2 bytes per code unit, ASCII ones included.
+      expect(keptBytes({ "a.txt": "x".repeat(100), "b.txt": "é" }, true)).toBe(2 * (5 + 100) + 2 * (5 + 1));
     } finally {
       clearInviteSandboxes(owner);
     }
@@ -642,12 +645,14 @@ describe("Invite upload route", () => {
   }
 
   // A one-file zip, written by Python so the test needs no zip library.
-  function writeZip(dir: string): string {
+  function writeZip(dir: string, files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" }): string {
     const zipPath = join(dir, "src.zip");
     const made = Bun.spawnSync([
       PYTHON_BIN,
       "-c",
-      `import zipfile\nwith zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:\n    z.writestr("src/a.ts", "export const a = 1;\\n")\n`,
+      'import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], "w") as z:\n    for name, text in json.loads(sys.argv[2]).items():\n        z.writestr(name, text)\n',
+      zipPath,
+      JSON.stringify(files),
     ]);
     expect(made.exitCode).toBe(0);
     return zipPath;
@@ -690,6 +695,25 @@ describe("Invite upload route", () => {
 
       // Both failures released the gate and the session mark: the next upload runs.
       expect((await upload(await validForm())).status).toBe(200);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  test("a result with one non-ASCII character counts every kept string at 2 bytes per code unit", async () => {
+    const u = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-width-zip-"));
+    try {
+      const projectId = await createProject(u, "Mixed Text Upload");
+      const files = { "src/a.ts": "export const a = 1;\n".repeat(50), "docs/b.md": "café\n" };
+      const zipPath = writeZip(tmp, files);
+      const usedBase = inviteSnapshotBytes();
+      expect((await send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+      expect((await send(`/api/projects/${projectId}/source/files`, u)).json!.files).toEqual(["docs/b.md", "src/a.ts"]);
+      // The helper's output held "é", so it was decoded as UTF-16: the ASCII file counts double too.
+      const codeUnits = Object.entries(files).reduce((sum, [path, text]) => sum + path.length + text.length, 0);
+      expect(inviteSnapshotBytes() - usedBase).toBe(2 * codeUnits);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       await post("/api/auth/logout", { session: u.session });

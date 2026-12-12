@@ -51,6 +51,8 @@ interface SnapshotEntry {
   ownerSessionId: string;
   files: Record<string, string>;
   summary: OpenShellScanSummary;
+  // The helper output these files were parsed from was decoded to a UTF-16 string (see snapshotBytes).
+  utf16Text: boolean;
 }
 
 // Volatile in-memory workspace storage keyed by projectId.
@@ -68,16 +70,22 @@ export function inviteSnapshotBytes(): number {
 // JavaScriptCore keeps a string at 1 byte per character only when none is above U+00FF, otherwise at 2
 // bytes per UTF-16 code unit: one such character doubles the whole string.
 const ABOVE_LATIN1 = /[^\u0000-\u00ff]/;
+// Bun decodes UTF-8 to a 1-byte string only when every byte is ASCII; one other character, even a Latin-1
+// one, makes the whole decoded text UTF-16, and JSON.parse then keeps every string from it at 2 bytes per
+// code unit, ASCII ones included (measured with Bun 1.4.4: a 50 M-character ASCII value took 48.6 MiB
+// parsed from an ASCII text, and 96.7 MiB when the same text also held one "é" or "€").
+const NON_ASCII = /[^\u0000-\u007f]/;
 
-function inMemoryBytes(text: string): number {
-  return ABOVE_LATIN1.test(text) ? 2 * text.length : text.length;
+function inMemoryBytes(text: string, utf16Text: boolean): number {
+  return utf16Text || ABOVE_LATIN1.test(text) ? 2 * text.length : text.length;
 }
 
-// Counted at their in-memory size, not their UTF-8 size, so the budget bounds the RAM they take.
-function snapshotBytes(files: Record<string, string>): number {
+// Counted at their in-memory size, not their UTF-8 size, so the budget bounds the RAM they take: 2 bytes
+// per code unit for every string of a result decoded as UTF-16, and per string otherwise.
+function snapshotBytes(files: Record<string, string>, utf16Text: boolean): number {
   let total = 0;
   for (const [path, text] of Object.entries(files)) {
-    total += inMemoryBytes(path) + inMemoryBytes(text);
+    total += inMemoryBytes(path, utf16Text) + inMemoryBytes(text, utf16Text);
   }
   return total;
 }
@@ -133,7 +141,7 @@ export async function runInviteImport<T>(ownerSessionId: string, task: () => Pro
  * this one replaces the project's previous one.
  */
 export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry): void {
-  const bytes = snapshotBytes(entry.files);
+  const bytes = snapshotBytes(entry.files, entry.utf16Text);
   const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
   // Net of the replaced snapshot: a smaller re-import is kept even when the budget is nearly full.
   if (inviteSnapshotBytesUsed - replacedBytes + bytes > INVITE_SNAPSHOT_BUDGET_BYTES) {
@@ -182,11 +190,17 @@ export async function readHelperOutput(
   return joined.toString("utf8");
 }
 
+/** A helper's parsed result, and whether its stdout was decoded to a UTF-16 string (see snapshotBytes). */
+interface HelperRun<T> {
+  result: T;
+  utf16Text: boolean;
+}
+
 async function runPythonScript<T>(
   script: string,
   payload: Record<string, unknown>,
   maxStdoutBytes = Number.POSITIVE_INFINITY,
-): Promise<T> {
+): Promise<HelperRun<T>> {
   const proc = Bun.spawn([PYTHON_BIN, script], {
     stdin: "pipe",
     stdout: "pipe",
@@ -224,7 +238,7 @@ async function runPythonScript<T>(
   if (code !== 0 && !stdout.trim()) {
     throw new Error(`OpenShell helper failed (${code}): ${stderr}`);
   }
-  return parseHelperResult<T>(stdout, code);
+  return { result: parseHelperResult<T>(stdout, code), utf16Text: NON_ASCII.test(stdout) };
 }
 
 /**
@@ -260,7 +274,7 @@ let probeCache: { at: number; result: Promise<ProbeResult> } | null = null;
 
 export async function probeOpenShellRuntime(): Promise<ProbeResult> {
   if (probeCache && Date.now() - probeCache.at < PROBE_TTL_MS) return probeCache.result;
-  const result = runPythonScript<ProbeResult>(SANDBOX_PY, { action: "probe" });
+  const result = runPythonScript<ProbeResult>(SANDBOX_PY, { action: "probe" }).then((run) => run.result);
   probeCache = { at: Date.now(), result };
   // A failed probe is not cached, so the next call retries.
   result.catch(() => {
@@ -406,7 +420,7 @@ export async function ingestUploadedArchive(params: {
     const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
     const tempArchive = join(tempDir, safeName);
     writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-    const q = await runPythonScript<QuarantineResult>(
+    const run = await runPythonScript<QuarantineResult>(
       QUARANTINE_PY,
       { action: "quarantine_archive", archivePath: tempArchive, filename: safeName, ...helperLimits(invite) },
       invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
@@ -416,7 +430,8 @@ export async function ingestUploadedArchive(params: {
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
       sourceKind: "upload",
-      quarantine: q,
+      quarantine: run.result,
+      utf16Text: run.utf16Text,
     });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -437,7 +452,7 @@ export async function ingestGithubSource(params: {
     if (params.githubToken) {
       await verifyGithubTokenScope(params.repoUrl, params.githubToken);
     }
-    const q = await runPythonScript<QuarantineResult>(
+    const run = await runPythonScript<QuarantineResult>(
       QUARANTINE_PY,
       {
         action: "quarantine_github",
@@ -452,7 +467,8 @@ export async function ingestGithubSource(params: {
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
       sourceKind: params.sourceKind,
-      quarantine: q,
+      quarantine: run.result,
+      utf16Text: run.utf16Text,
     });
   };
   return invite ? runInviteImport(params.ownerSessionId, ingest) : ingest();
@@ -491,17 +507,20 @@ async function registerQuarantinedSource(params: {
   ownerSessionId: string;
   sourceKind: "upload" | "github_public" | "github_private";
   quarantine: QuarantineResult;
+  utf16Text: boolean;
 }): Promise<OpenShellScanSummary> {
-  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine } = params;
+  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine, utf16Text } = params;
   const probe =
     sessionMode === "invite"
       ? await probeOpenShellRuntime()
-      : await runPythonScript<ProbeResult>(SANDBOX_PY, {
-          action: "materialize",
-          projectId,
-          files: quarantine.files,
-          rootDigest: quarantine.rootDigest,
-        });
+      : (
+          await runPythonScript<ProbeResult>(SANDBOX_PY, {
+            action: "materialize",
+            projectId,
+            files: quarantine.files,
+            rootDigest: quarantine.rootDigest,
+          })
+        ).result;
 
   const summary: OpenShellScanSummary = {
     sandboxName: `aeion-spec-${projectId.slice(0, 12)}`,
@@ -529,6 +548,7 @@ async function registerQuarantinedSource(params: {
       ownerSessionId,
       files: quarantine.files,
       summary,
+      utf16Text,
     });
   } else {
     dropSnapshot(projectId);
