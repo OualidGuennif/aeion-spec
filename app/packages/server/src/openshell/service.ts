@@ -51,6 +51,8 @@ interface SnapshotEntry {
   ownerSessionId: string;
   files: Record<string, string>;
   summary: OpenShellScanSummary;
+  // The helper output these files were parsed from was decoded to a UTF-16 string (see snapshotBytes).
+  utf16Text: boolean;
 }
 
 // Volatile in-memory workspace storage keyed by projectId.
@@ -65,10 +67,25 @@ export function inviteSnapshotBytes(): number {
   return inviteSnapshotBytesUsed;
 }
 
-function snapshotBytes(files: Record<string, string>): number {
+// JavaScriptCore keeps a string at 1 byte per character only when none is above U+00FF, otherwise at 2
+// bytes per UTF-16 code unit: one such character doubles the whole string.
+const ABOVE_LATIN1 = /[^\u0000-\u00ff]/;
+// Bun decodes UTF-8 to a 1-byte string only when every byte is ASCII; one other character, even a Latin-1
+// one, makes the whole decoded text UTF-16, and JSON.parse then keeps every string from it at 2 bytes per
+// code unit, ASCII ones included (measured with Bun 1.4.4: a 50 M-character ASCII value took 48.6 MiB
+// parsed from an ASCII text, and 96.7 MiB when the same text also held one "é" or "€").
+const NON_ASCII = /[^\u0000-\u007f]/;
+
+function inMemoryBytes(text: string, utf16Text: boolean): number {
+  return utf16Text || ABOVE_LATIN1.test(text) ? 2 * text.length : text.length;
+}
+
+// Counted at their in-memory size, not their UTF-8 size, so the budget bounds the RAM they take: 2 bytes
+// per code unit for every string of a result decoded as UTF-16, and per string otherwise.
+function snapshotBytes(files: Record<string, string>, utf16Text: boolean): number {
   let total = 0;
   for (const [path, text] of Object.entries(files)) {
-    total += Buffer.byteLength(path, "utf8") + Buffer.byteLength(text, "utf8");
+    total += inMemoryBytes(path, utf16Text) + inMemoryBytes(text, utf16Text);
   }
   return total;
 }
@@ -90,12 +107,14 @@ const MAX_HELPER_STDERR_BYTES = 1 * MIB;
 // The data segment of an invite import's helper, set by the kernel (RLIMIT_DATA); a git clone inherits it.
 export const MAX_INVITE_HELPER_MEMORY_BYTES = 256 * MIB;
 
-// The RAM of one invite import, and the gate below runs one at a time: the request body (<= 106 MiB,
-// bounded by the server), the parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB,
-// kernel-enforced); its stdout read by the server (<= 40 MiB, briefly twice while joined), then the
-// decoded text and the parsed files (at most 2 bytes per character each, <= 80 MiB each). Their sum,
-// about 0.8 GiB, bounds the import in flight before garbage collection; the budget above bounds only
-// kept snapshots, so invite RAM stays within about 1.3 GiB in all.
+// The RAM of one invite import, and the gate below runs one at a time: the request body as the form
+// parser buffers it (<= 106 MiB, read through readUploadFormWithin, never copied a second time), the
+// parsed file and its byte copy (<= 100 MiB each); the helper (<= 256 MiB, kernel-enforced); its stdout
+// read by the server (<= 40 MiB, briefly twice while joined), then the decoded text and the parsed files
+// (at most 2 bytes per character each, <= 80 MiB each). Their sum, about 0.8 GiB, bounds the import in
+// flight before garbage collection. A queued upload's body is not read until its turn: Bun holds it
+// back from the client (backpressure), so the four waiting add no body bytes. With the 512 MiB budget
+// of kept snapshots, invite RAM stays within about 1.3 GiB in all.
 const inviteImportGate = new ConcurrencyGate(1, 4);
 // Invite sessions with an import queued or running: one each, so that one session cannot fill the queue.
 const inviteImportSessions = new Set<string>();
@@ -122,7 +141,7 @@ export async function runInviteImport<T>(ownerSessionId: string, task: () => Pro
  * this one replaces the project's previous one.
  */
 export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry): void {
-  const bytes = snapshotBytes(entry.files);
+  const bytes = snapshotBytes(entry.files, entry.utf16Text);
   const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
   // Net of the replaced snapshot: a smaller re-import is kept even when the budget is nearly full.
   if (inviteSnapshotBytesUsed - replacedBytes + bytes > INVITE_SNAPSHOT_BUDGET_BYTES) {
@@ -171,11 +190,17 @@ export async function readHelperOutput(
   return joined.toString("utf8");
 }
 
+/** A helper's parsed result, and whether its stdout was decoded to a UTF-16 string (see snapshotBytes). */
+interface HelperRun<T> {
+  result: T;
+  utf16Text: boolean;
+}
+
 async function runPythonScript<T>(
   script: string,
   payload: Record<string, unknown>,
   maxStdoutBytes = Number.POSITIVE_INFINITY,
-): Promise<T> {
+): Promise<HelperRun<T>> {
   const proc = Bun.spawn([PYTHON_BIN, script], {
     stdin: "pipe",
     stdout: "pipe",
@@ -213,11 +238,34 @@ async function runPythonScript<T>(
   if (code !== 0 && !stdout.trim()) {
     throw new Error(`OpenShell helper failed (${code}): ${stderr}`);
   }
-  const parsed = JSON.parse(stdout) as T & { error?: string };
+  return { result: parseHelperResult<T>(stdout, code), utf16Text: NON_ASCII.test(stdout) };
+}
+
+/**
+ * Reads a helper's stdout. A failed helper may have stopped part-way through its result: its own error
+ * line then follows on a line of its own, and anything else becomes a plain helper failure, never a
+ * JSON parse error carrying the output.
+ */
+export function parseHelperResult<T>(stdout: string, code: number): T {
+  const parsed = (code === 0 ? JSON.parse(stdout) : parseFailedHelperOutput(stdout, code)) as T & { error?: string };
   if (parsed && typeof parsed === "object" && "error" in parsed && parsed.error) {
     throw new Error(parsed.error);
   }
   return parsed;
+}
+
+function parseFailedHelperOutput(stdout: string, code: number): unknown {
+  const failed = new Error(`OpenShell helper failed (${code}); its result could not be read.`);
+  for (const text of [stdout, stdout.slice(stdout.lastIndexOf("\n") + 1)]) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown };
+      // A failed helper's only usable answer is its error line.
+      if (parsed && typeof parsed === "object" && typeof parsed.error === "string") return parsed;
+    } catch {
+      // Not JSON: the next candidate, then the plain failure.
+    }
+  }
+  throw failed;
 }
 
 // The runtime does not change between requests; probing spawns Python, so reuse a recent answer.
@@ -226,7 +274,7 @@ let probeCache: { at: number; result: Promise<ProbeResult> } | null = null;
 
 export async function probeOpenShellRuntime(): Promise<ProbeResult> {
   if (probeCache && Date.now() - probeCache.at < PROBE_TTL_MS) return probeCache.result;
-  const result = runPythonScript<ProbeResult>(SANDBOX_PY, { action: "probe" });
+  const result = runPythonScript<ProbeResult>(SANDBOX_PY, { action: "probe" }).then((run) => run.result);
   probeCache = { at: Date.now(), result };
   // A failed probe is not cached, so the next call retries.
   result.catch(() => {
@@ -266,6 +314,211 @@ export async function readBoundedUploadBytes(
   return total === out.byteLength ? out : out.subarray(0, total);
 }
 
+// The most the upload route reads of a body: the 100 MiB archive, its multipart framing and slack. The
+// server's maxRequestBodySize says the same, but does not apply to a request handed to app.handle.
+export const MAX_UPLOAD_BODY_BYTES = 106 * MIB;
+// The web client sends one part, `archive`; the parser builds every part before the route looks at it.
+export const MAX_UPLOAD_FORM_PARTS = 4;
+// An invite upload holds the one import slot while its body arrives, so the whole read has a deadline.
+export const INVITE_UPLOAD_BODY_DEADLINE_MS = 120_000;
+let inviteUploadBodyDeadlineMs = INVITE_UPLOAD_BODY_DEADLINE_MS;
+
+/** The deadline of an invite upload's body read: 120 s, unless a test changed it. */
+export function inviteUploadDeadlineMs(): number {
+  return inviteUploadBodyDeadlineMs;
+}
+
+/** Sets the deadline inviteUploadDeadlineMs returns; no argument restores 120 s. */
+export function setInviteUploadDeadlineForTests(ms = INVITE_UPLOAD_BODY_DEADLINE_MS): void {
+  inviteUploadBodyDeadlineMs = ms;
+}
+
+// RFC 2046: 1 to 70 characters from this set, the last one not a space.
+const MULTIPART_BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+
+/** The boundary of a `multipart/form-data` content type, or null for any other type or an invalid boundary. */
+function multipartBoundary(contentType: string | null): string | null {
+  const [mediaType, ...params] = (contentType ?? "").split(";");
+  if (mediaType!.trim().toLowerCase() !== "multipart/form-data") return null;
+  const boundaries = params
+    .map((param) => param.trim())
+    .filter((param) => param.slice(0, param.indexOf("=")).trim().toLowerCase() === "boundary")
+    .map((param) => param.slice(param.indexOf("=") + 1).trim());
+  // A second boundary parameter is ambiguous: refused rather than guessed.
+  if (boundaries.length !== 1) return null;
+  let boundary = boundaries[0]!;
+  if (boundary.length >= 2 && boundary.startsWith('"') && boundary.endsWith('"')) boundary = boundary.slice(1, -1);
+  return MULTIPART_BOUNDARY.test(boundary) ? boundary : null;
+}
+
+const LF = 0x0a;
+const CR = 0x0d;
+const SPACE = 0x20;
+const TAB = 0x09;
+const DASH = 0x2d;
+
+/**
+ * Counts the delimiter lines of a multipart body as it streams. RFC 2046 puts a delimiter at the start
+ * of a line (`CRLF--boundary`, or `--boundary` opening the body), followed by optional spaces and CRLF,
+ * or by `--` for the close. A `--boundary` in a part's bytes, a zip's for one, is content, not a
+ * delimiter. So an occurrence counts when it is at the start of a line (after LF, CRLF included) or
+ * followed by CR, LF, a space, a tab or `--`: a superset of the RFC's delimiters, and of looser
+ * parsers' (bare LF, a delimiter not after a line break), so the count never falls below the parts the
+ * form parser builds. Delimiters after the close count too: a parser may read up to the last one.
+ * A boundary cut between two chunks, or whose next bytes are still to come, is judged once they arrive,
+ * and counted once.
+ */
+export class MultipartDelimiterCounter {
+  count = 0;
+  private readonly dashBoundary: Buffer;
+  // The bytes not yet judged, after the one byte before them (which tells a line start). The body's
+  // start is a line start: the window starts with a virtual LF.
+  private window = Buffer.from([LF]);
+  // Where in `window` the next occurrence may start: 0 before any byte, then 1.
+  private from = 0;
+
+  constructor(boundary: string) {
+    this.dashBoundary = Buffer.from(`--${boundary}`);
+  }
+
+  /** Counts the delimiters `chunk` completes; bytes it cannot judge yet are kept, at most 74. */
+  push(chunk: Uint8Array): void {
+    this.scan(Buffer.concat([this.window, chunk]), false);
+  }
+
+  /** At the end of the body: a boundary still waiting for its next bytes counts. */
+  finish(): void {
+    this.scan(this.window, true);
+  }
+
+  private scan(window: Buffer, final: boolean): void {
+    const length = this.dashBoundary.length;
+    // Every occurrence starting before `keep` is judged. One starting past the window's last `length`
+    // bytes may still be cut by its end.
+    let keep = Math.max(this.from, window.length - length);
+    for (let at = window.indexOf(this.dashBoundary, this.from); at !== -1; at = window.indexOf(this.dashBoundary, at + 1)) {
+      const verdict = this.isDelimiter(window, at, final);
+      if (verdict === undefined) {
+        keep = at;
+        break;
+      }
+      if (verdict) this.count += 1;
+      keep = Math.max(keep, at + 1);
+    }
+    // The byte before `keep` is kept to judge the occurrence that may start there.
+    const start = Math.max(0, keep - 1);
+    this.window = Buffer.from(window.subarray(start));
+    this.from = keep - start;
+  }
+
+  /** Whether the occurrence at `at` is a delimiter; undefined when that depends on bytes still to come. */
+  private isDelimiter(window: Buffer, at: number, final: boolean): boolean | undefined {
+    // `at` is at least 1: the window always holds the byte before an occurrence.
+    if (window[at - 1] === LF) return true;
+    const next = at + this.dashBoundary.length;
+    if (next >= window.length) return final ? true : undefined;
+    const byte = window[next];
+    if (byte === CR || byte === LF || byte === SPACE || byte === TAB) return true;
+    if (byte !== DASH) return false;
+    if (next + 1 >= window.length) return final ? true : undefined;
+    return window[next + 1] === DASH;
+  }
+}
+
+function tooManyFields(): Error {
+  return new Error("Upload form has too many fields; nothing was kept.");
+}
+
+/**
+ * Parses a multipart upload whose body must stay within `maxBytes` and `MAX_UPLOAD_FORM_PARTS` parts,
+ * and arrive within `deadlineMs` when that is a finite number (null: no deadline). Anything but
+ * `multipart/form-data` with a valid boundary is refused with a 415 before the body is read. The body
+ * passes through to the form parser without a copy of its own; past a bound the source is cancelled,
+ * so nothing more is read, and the read fails with a 408 (deadline), a 413 (size) or a 400 (parts). A
+ * body that is not valid multipart is a 400 too.
+ */
+export async function readUploadFormWithin(
+  request: Request,
+  deadlineMs: number | null,
+  maxBytes = MAX_UPLOAD_BODY_BYTES,
+): Promise<FormData> {
+  const boundary = multipartBoundary(request.headers.get("content-type"));
+  if (boundary === null) {
+    request.body?.cancel().catch(() => undefined);
+    throw new UnsupportedMediaTypeError("Upload must be multipart/form-data.");
+  }
+  if (!request.body) throw new Error("Missing multipart upload body.");
+  const reader = request.body.getReader();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let failure: Error | null = null;
+  let complete = false;
+  // The first bound passed wins; the parser then sees an errored stream and the source is cancelled. A
+  // body read in full is not failed afterwards, while the parser finishes.
+  const stop = (err: Error) => {
+    if (failure || complete) return;
+    failure = err;
+    controller.error(err);
+    reader.cancel(err.message).catch(() => undefined);
+  };
+  // Every part starts with one delimiter and the close adds one.
+  const delimiters = new MultipartDelimiterCounter(boundary);
+  let total = 0;
+  const bounded = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+    async pull(c) {
+      const { done, value } = await reader.read();
+      // A read that ends because the source was cancelled is not a finished body.
+      if (failure) return;
+      if (done) {
+        // A boundary in the body's last bytes is judged now, before the parser sees the end.
+        delimiters.finish();
+        if (delimiters.count > MAX_UPLOAD_FORM_PARTS + 1) {
+          stop(tooManyFields());
+          return;
+        }
+        complete = true;
+        c.close();
+        return;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        stop(new PayloadTooLargeError(`Upload exceeds the ${maxBytes / MIB} MiB body limit; nothing was kept.`));
+        return;
+      }
+      delimiters.push(value);
+      if (delimiters.count > MAX_UPLOAD_FORM_PARTS + 1) {
+        stop(tooManyFields());
+        return;
+      }
+      c.enqueue(value);
+    },
+    cancel(reason) {
+      reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  // setTimeout treats Infinity as 0: only a finite deadline sets a timer.
+  const deadline =
+    deadlineMs !== null && Number.isFinite(deadlineMs)
+      ? setTimeout(
+          () => stop(new RequestTimeoutError(`Upload did not finish within ${deadlineMs / 1000} s; nothing was kept.`)),
+          deadlineMs,
+        )
+      : undefined;
+  try {
+    // The parser gets a header rebuilt from the checked boundary, never the client's own value.
+    const contentType = `multipart/form-data; boundary="${boundary}"`;
+    return await new Response(bounded, { headers: { "content-type": contentType } }).formData();
+  } catch (err) {
+    if (failure) throw failure;
+    // The parser's own error is a TypeError, which would read as a server fault.
+    throw new Error("Upload body is not valid multipart form data.", { cause: err });
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
 // Payload limits for one helper run: invite imports are capped, authenticated imports are not.
 function helperLimits(invite: boolean): { maxOutputBytes: number | null; maxMemoryBytes: number | null } {
   return {
@@ -295,7 +548,7 @@ export async function ingestUploadedArchive(params: {
     const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
     const tempArchive = join(tempDir, safeName);
     writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-    const q = await runPythonScript<QuarantineResult>(
+    const run = await runPythonScript<QuarantineResult>(
       QUARANTINE_PY,
       { action: "quarantine_archive", archivePath: tempArchive, filename: safeName, ...helperLimits(invite) },
       invite ? MAX_INVITE_IMPORT_OUTPUT_BYTES : undefined,
@@ -305,7 +558,8 @@ export async function ingestUploadedArchive(params: {
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
       sourceKind: "upload",
-      quarantine: q,
+      quarantine: run.result,
+      utf16Text: run.utf16Text,
     });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -326,7 +580,7 @@ export async function ingestGithubSource(params: {
     if (params.githubToken) {
       await verifyGithubTokenScope(params.repoUrl, params.githubToken);
     }
-    const q = await runPythonScript<QuarantineResult>(
+    const run = await runPythonScript<QuarantineResult>(
       QUARANTINE_PY,
       {
         action: "quarantine_github",
@@ -341,7 +595,8 @@ export async function ingestGithubSource(params: {
       sessionMode: params.sessionMode,
       ownerSessionId: params.ownerSessionId,
       sourceKind: params.sourceKind,
-      quarantine: q,
+      quarantine: run.result,
+      utf16Text: run.utf16Text,
     });
   };
   return invite ? runInviteImport(params.ownerSessionId, ingest) : ingest();
@@ -380,17 +635,20 @@ async function registerQuarantinedSource(params: {
   ownerSessionId: string;
   sourceKind: "upload" | "github_public" | "github_private";
   quarantine: QuarantineResult;
+  utf16Text: boolean;
 }): Promise<OpenShellScanSummary> {
-  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine } = params;
+  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine, utf16Text } = params;
   const probe =
     sessionMode === "invite"
       ? await probeOpenShellRuntime()
-      : await runPythonScript<ProbeResult>(SANDBOX_PY, {
-          action: "materialize",
-          projectId,
-          files: quarantine.files,
-          rootDigest: quarantine.rootDigest,
-        });
+      : (
+          await runPythonScript<ProbeResult>(SANDBOX_PY, {
+            action: "materialize",
+            projectId,
+            files: quarantine.files,
+            rootDigest: quarantine.rootDigest,
+          })
+        ).result;
 
   const summary: OpenShellScanSummary = {
     sandboxName: `aeion-spec-${projectId.slice(0, 12)}`,
@@ -418,6 +676,7 @@ async function registerQuarantinedSource(params: {
       ownerSessionId,
       files: quarantine.files,
       summary,
+      utf16Text,
     });
   } else {
     dropSnapshot(projectId);
@@ -525,4 +784,12 @@ export function searchSandboxFiles(
 
 export class PayloadTooLargeError extends Error {
   readonly status = 413;
+}
+
+export class RequestTimeoutError extends Error {
+  readonly status = 408;
+}
+
+export class UnsupportedMediaTypeError extends Error {
+  readonly status = 415;
 }

@@ -461,5 +461,7 @@ if __name__ == "__main__":
             )
         except MemoryError:
             message = _MEMORY_ERROR_JSON
-        sys.stdout.write(message)
+        # A result that failed part-way may already be on stdout: the error starts its own line, so the
+        # server can still read it. JSON allows the leading newline when nothing was written before.
+        sys.stdout.write("\n" + message)
         sys.exit(1)

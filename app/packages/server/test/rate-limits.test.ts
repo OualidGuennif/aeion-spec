@@ -1,13 +1,14 @@
 // Spec: knowledge/components/aeion-engine.md
 // The bounds on pre-auth endpoints: per-client windows counted before the body is parsed, the invite
-// cap, the login backoff, the hashing gate, the invite import gate and the kept-snapshot budget.
+// cap, the login backoff, the hashing gate, the invite import gate, the invite upload body read and the
+// kept-snapshot budget.
 
 process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
 process.env.AEION_SKIP_GITHUB_API = "1";
 
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { OpenShellScanSummary } from "@aeion-spec/shared";
@@ -32,9 +33,15 @@ import {
   inviteSnapshotBytes,
   keepInviteSnapshot,
   listSandboxFiles,
+  parseHelperResult,
+  MAX_UPLOAD_FORM_PARTS,
   PayloadTooLargeError,
   readHelperOutput,
+  readUploadFormWithin,
+  RequestTimeoutError,
   runInviteImport,
+  setInviteUploadDeadlineForTests,
+  UnsupportedMediaTypeError,
 } from "../src/openshell/service.ts";
 
 const PYTHON_BIN = resolve(import.meta.dir, "../../../../.venv/bin/python");
@@ -493,11 +500,12 @@ describe("Invite snapshot budget at keep time", () => {
   const mib = "x".repeat(1024 * 1024);
   const filesOf = (count: number, prefix = "f") =>
     Object.fromEntries(Array.from({ length: count }, (_, i) => [`${prefix}${i}.txt`, mib]));
-  const entryFor = (owner: string, files: Record<string, string>) => ({
+  const entryFor = (owner: string, files: Record<string, string>, utf16Text = false) => ({
     sessionMode: "invite" as const,
     ownerSessionId: owner,
     files,
     summary: {} as OpenShellScanSummary,
+    utf16Text,
   });
 
   // Keeps 270 MiB for one project and fills the budget with another, leaving less than 1 MiB free.
@@ -542,14 +550,38 @@ describe("Invite snapshot budget at keep time", () => {
     expect(inviteSnapshotBytes()).toBe(usedBase);
   });
 
+  test("kept paths and contents count at their in-memory size, not their UTF-8 size", () => {
+    const usedBase = inviteSnapshotBytes();
+    const owner = `inv_sess_width_${crypto.randomUUID()}`;
+    const keptBytes = (files: Record<string, string>, utf16Text = false) => {
+      keepInviteSnapshot("proj_width", entryFor(owner, files, utf16Text));
+      return inviteSnapshotBytes() - usedBase;
+    };
+    try {
+      // From a result whose text was ASCII only, each string counts on its own. ASCII: 1 byte per character.
+      expect(keptBytes({ "a.txt": "x".repeat(100) })).toBe(5 + 100);
+      // Latin-1 accents stay 1 byte per character, though each is 2 bytes of UTF-8.
+      expect(keptBytes({ "é.txt": "é".repeat(100) })).toBe(5 + 100);
+      // One character above U+00FF makes the whole string 2 bytes per code unit.
+      expect(keptBytes({ "a.txt": `${"x".repeat(99)}€` })).toBe(5 + 2 * 100);
+      // An astral character is two code units; a wide path counts on its own.
+      expect(keptBytes({ "€.txt": `${"x".repeat(98)}😀` })).toBe(2 * 5 + 2 * 100);
+      // From a result decoded as UTF-16, every string counts 2 bytes per code unit, ASCII ones included.
+      expect(keptBytes({ "a.txt": "x".repeat(100), "b.txt": "é" }, true)).toBe(2 * (5 + 100) + 2 * (5 + 1));
+    } finally {
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+  });
+
   test("replacement, logout and expiry release the kept bytes", async () => {
     const usedBase = inviteSnapshotBytes();
-    // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100; UTF-8 bytes, not characters.
+    // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100.
     const owner = `inv_sess_release_${crypto.randomUUID()}`;
     keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "x".repeat(95) }));
     expect(inviteSnapshotBytes()).toBe(usedBase + 100);
-    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "é".repeat(72) + "x" }));
-    expect(inviteSnapshotBytes()).toBe(usedBase + 150);
+    keepInviteSnapshot("proj_release_a", entryFor(owner, { "a.txt": "€".repeat(72) + "x" }));
+    expect(inviteSnapshotBytes()).toBe(usedBase + 5 + 2 * 73);
     clearInviteSandboxes(owner);
     expect(inviteSnapshotBytes()).toBe(usedBase);
 
@@ -580,10 +612,56 @@ describe("Invite snapshot budget at keep time", () => {
   });
 });
 
+// A one-file zip, written by Python so the test needs no zip library.
+function writeZip(dir: string, files: Record<string, string> = { "src/a.ts": "export const a = 1;\n" }): string {
+  const zipPath = join(dir, "src.zip");
+  const made = Bun.spawnSync([
+    PYTHON_BIN,
+    "-c",
+    'import json, sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], "w") as z:\n    for name, text in json.loads(sys.argv[2]).items():\n        z.writestr(name, text)\n',
+    zipPath,
+    JSON.stringify(files),
+  ]);
+  expect(made.exitCode).toBe(0);
+  return zipPath;
+}
+
+// A browser-style boundary, and a stored (uncompressed) zip whose file holds it mid-line, followed by
+// bytes no delimiter has: content the form parser leaves in the part, which the part cap must not count.
+const BOUNDARY_IN_ZIP = "----AeionFormBoundary7MA4YWxkTrZu0gW";
+function zipHoldingBoundary(dir: string, boundary = BOUNDARY_IN_ZIP): Uint8Array<ArrayBuffer> {
+  const text = ["x", "-x", ".", "=", "/"].map((after) => `see --${boundary}${after} here;`).join(" ");
+  return new Uint8Array(readFileSync(writeZip(dir, { "src/a.ts": `// ${text.repeat(3)}\nexport const a = 1;\n` })));
+}
+
+// A multipart body of one part, `archive`, holding `zip` as is.
+function archiveBody(boundary: string, zip: Uint8Array): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="archive"; filename="src.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+      zip,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]),
+  );
+}
+
+function occurrences(bytes: Uint8Array, text: string): number {
+  const haystack = Buffer.from(bytes);
+  let count = 0;
+  for (let at = haystack.indexOf(text); at !== -1; at = haystack.indexOf(text, at + 1)) count += 1;
+  return count;
+}
+
 describe("Invite upload route", () => {
-  async function send(path: string, u: { session: string; csrf: string }, init: { method?: string; body?: BodyInit; json?: unknown } = {}) {
+  type InviteUser = { session: string; csrf: string };
+  async function send(
+    path: string,
+    u: InviteUser,
+    init: { method?: string; body?: BodyInit; json?: unknown; contentType?: string } = {},
+  ) {
     const headers = new Headers({ "x-aeion-session": u.session, "x-aeion": "1", "x-csrf-token": u.csrf });
     if (init.json !== undefined) headers.set("content-type", "application/json");
+    if (init.contentType) headers.set("content-type", init.contentType);
     const res = await app.handle(
       new Request(`http://127.0.0.1${path}`, {
         method: init.method ?? "GET",
@@ -594,30 +672,34 @@ describe("Invite upload route", () => {
     return { status: res.status, json: (await res.json().catch(() => null)) as Record<string, any> | null };
   }
 
-  test("a request that fails before a result is kept leaves the previous snapshot and summary unchanged", async () => {
+  async function inviteUser(): Promise<InviteUser> {
     const inv = await post("/api/auth/invite");
-    const u = { session: inv.json!.sessionToken as string, csrf: inv.json!.user.csrfToken as string };
+    return { session: inv.json!.sessionToken as string, csrf: inv.json!.user.csrfToken as string };
+  }
+
+  async function createProject(u: InviteUser, name: string): Promise<string> {
+    const created = await send("/api/projects", u, {
+      method: "POST",
+      json: { name, sourceKind: "empty", releaseVersion: "0.1.0" },
+    });
+    expect(created.status).toBe(200);
+    return created.json!.project.id as string;
+  }
+
+  async function archiveForm(zipPath: string): Promise<FormData> {
+    const form = new FormData();
+    form.set("archive", new File([await Bun.file(zipPath).arrayBuffer()], "src.zip"));
+    return form;
+  }
+
+  test("a request that fails before a result is kept leaves the previous snapshot and summary unchanged", async () => {
+    const u = await inviteUser();
     const tmp = mkdtempSync(join(tmpdir(), "aeion-gate-zip-"));
     try {
-      const created = await send("/api/projects", u, {
-        method: "POST",
-        json: { name: "Gate Upload", sourceKind: "empty", releaseVersion: "0.1.0" },
-      });
-      expect(created.status).toBe(200);
-      const projectId = created.json!.project.id as string;
-      const zipPath = join(tmp, "src.zip");
-      const made = Bun.spawnSync([
-        PYTHON_BIN,
-        "-c",
-        `import zipfile\nwith zipfile.ZipFile(${JSON.stringify(zipPath)}, "w") as z:\n    z.writestr("src/a.ts", "export const a = 1;\\n")\n`,
-      ]);
-      expect(made.exitCode).toBe(0);
+      const projectId = await createProject(u, "Gate Upload");
+      const zipPath = writeZip(tmp);
       const upload = (form: FormData) => send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: form });
-      const validForm = async () => {
-        const form = new FormData();
-        form.set("archive", new File([await Bun.file(zipPath).arrayBuffer()], "src.zip"));
-        return form;
-      };
+      const validForm = () => archiveForm(zipPath);
 
       expect((await upload(await validForm())).status).toBe(200);
       const kept = await send(`/api/projects/${projectId}/source/files`, u);
@@ -628,6 +710,13 @@ describe("Invite upload route", () => {
       const missing = new FormData();
       missing.set("other", "x");
       expect((await upload(missing)).status).toBe(400);
+      // Not multipart: refused before the body is read.
+      const urlencoded = await send(`/api/projects/${projectId}/source/upload`, u, {
+        method: "POST",
+        body: new URLSearchParams({ archive: "x" }),
+      });
+      expect(urlencoded.status).toBe(415);
+      expect(urlencoded.json!.error).toBe("Upload must be multipart/form-data.");
       // Not an archive: the helper fails.
       const broken = new FormData();
       broken.set("archive", new File([new TextEncoder().encode("not an archive")], "src.zip"));
@@ -639,13 +728,375 @@ describe("Invite upload route", () => {
       expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
       expect(inviteSnapshotBytes()).toBe(keptBytes);
 
-      // Both failures released the gate and the session mark: the next upload runs.
+      // The failures released the gate and the session mark: the next upload runs.
       expect((await upload(await validForm())).status).toBe(200);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       await post("/api/auth/logout", { session: u.session });
     }
   }, 60_000);
+
+  test("an archive whose bytes hold the request's boundary uploads like any other", async () => {
+    const u = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-boundary-route-"));
+    try {
+      const projectId = await createProject(u, "Boundary Upload");
+      const zip = zipHoldingBoundary(tmp);
+      // More boundaries than the cap allows delimiters: counting them all refused this upload (400).
+      expect(occurrences(zip, `--${BOUNDARY_IN_ZIP}`)).toBeGreaterThan(MAX_UPLOAD_FORM_PARTS + 1);
+      const res = await send(`/api/projects/${projectId}/source/upload`, u, {
+        method: "POST",
+        body: archiveBody(BOUNDARY_IN_ZIP, zip),
+        contentType: `multipart/form-data; boundary=${BOUNDARY_IN_ZIP}`,
+      });
+      expect(res.status).toBe(200);
+      expect((await send(`/api/projects/${projectId}/source/files`, u)).json!.files).toEqual(["src/a.ts"]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  test("a signed-in upload reads its body through the same caps: one archive is kept, too many parts are a 400", async () => {
+    const reg = await post("/api/auth/register", {
+      body: { email: `upload-${crypto.randomUUID()}@aeion.test`, password: "strong-passphrase-2026!", displayName: "upload" },
+    });
+    expect(reg.status).toBe(200);
+    const u = { session: reg.json!.sessionToken as string, csrf: reg.json!.user.csrfToken as string };
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-auth-zip-"));
+    try {
+      const projectId = await createProject(u, "Signed-in Upload");
+      const zipPath = writeZip(tmp);
+      const upload = (form: FormData) => send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: form });
+      expect((await upload(await archiveForm(zipPath))).status).toBe(200);
+      const kept = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(kept.json!.files).toEqual(["src/a.ts"]);
+
+      const crowded = await archiveForm(zipPath);
+      for (let i = 0; i < MAX_UPLOAD_FORM_PARTS; i++) crowded.append(`extra${i}`, "x");
+      const refused = await upload(crowded);
+      expect(refused.status).toBe(400);
+      expect(refused.json!.error).toBe("Upload form has too many fields; nothing was kept.");
+      const after = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  test("a result with one non-ASCII character counts every kept string at 2 bytes per code unit", async () => {
+    const u = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-width-zip-"));
+    try {
+      const projectId = await createProject(u, "Mixed Text Upload");
+      const files = { "src/a.ts": "export const a = 1;\n".repeat(50), "docs/b.md": "café\n" };
+      const zipPath = writeZip(tmp, files);
+      const usedBase = inviteSnapshotBytes();
+      expect((await send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+      expect((await send(`/api/projects/${projectId}/source/files`, u)).json!.files).toEqual(["docs/b.md", "src/a.ts"]);
+      // The helper's output held "é", so it was decoded as UTF-16: the ASCII file counts double too.
+      const codeUnits = Object.entries(files).reduce((sum, [path, text]) => sum + path.length + text.length, 0);
+      expect(inviteSnapshotBytes() - usedBase).toBe(2 * codeUnits);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  // The route's 120 s deadline is shortened through its one setting; the gate and the helper stay real.
+  test("a body that never finishes is a 408 at its deadline, keeps nothing and lets the queued import run", async () => {
+    const DEADLINE_MS = 300;
+    setInviteUploadDeadlineForTests(DEADLINE_MS);
+    const a = await inviteUser();
+    const b = await inviteUser();
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-stall-zip-"));
+    try {
+      const projectA = await createProject(a, "Stalled Upload");
+      const projectB = await createProject(b, "Queued Upload");
+      const zipPath = writeZip(tmp);
+      const usedBase = inviteSnapshotBytes();
+      expect((await send(`/api/projects/${projectA}/source/upload`, a, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+      const kept = await send(`/api/projects/${projectA}/source/files`, a);
+      const oneSnapshot = inviteSnapshotBytes() - usedBase;
+      expect(oneSnapshot).toBeGreaterThan(0);
+
+      // A body that starts, then never sends another byte nor ends.
+      let cancelled = false;
+      const stalled = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('--zz\r\nContent-Disposition: form-data; name="archive"; filename="src.zip"\r\n\r\nPK'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const finished: string[] = [];
+      const startedAt = performance.now();
+      const stalledRun = send(`/api/projects/${projectA}/source/upload`, a, {
+        method: "POST",
+        body: stalled,
+        contentType: "multipart/form-data; boundary=zz",
+      }).then((res) => {
+        finished.push("stalled");
+        return res;
+      });
+      // Let the stalled upload take the one slot before the next one queues behind it.
+      await Bun.sleep(50);
+      const queuedRun = send(`/api/projects/${projectB}/source/upload`, b, { method: "POST", body: await archiveForm(zipPath) }).then(
+        (res) => {
+          finished.push("queued");
+          return res;
+        },
+      );
+
+      const stalledRes = await stalledRun;
+      expect(stalledRes.status).toBe(408);
+      expect(stalledRes.json!.error).toContain("did not finish within 0.3 s; nothing was kept");
+      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(DEADLINE_MS - 5);
+      expect(cancelled).toBe(true);
+
+      // The queued import ran only once the stalled one let go of the slot.
+      expect((await queuedRun).status).toBe(200);
+      expect(finished).toEqual(["stalled", "queued"]);
+
+      // The stalled upload kept nothing: A's snapshot and summary are as they were, and the budget holds
+      // exactly A's snapshot and B's identical one.
+      const after = await send(`/api/projects/${projectA}/source/files`, a);
+      expect(after.json!.files).toEqual(["src/a.ts"]);
+      expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
+      expect(inviteSnapshotBytes()).toBe(usedBase + 2 * oneSnapshot);
+
+      // The stalled session's mark is gone: its next upload runs.
+      expect((await send(`/api/projects/${projectA}/source/upload`, a, { method: "POST", body: await archiveForm(zipPath) })).status).toBe(200);
+    } finally {
+      setInviteUploadDeadlineForTests();
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: a.session });
+      await post("/api/auth/logout", { session: b.session });
+    }
+  }, 60_000);
+});
+
+describe("Bounded upload body read", () => {
+  const MIB = 1024 * 1024;
+  const requestOf = (body: ReadableStream<Uint8Array> | FormData | string, contentType?: string) =>
+    new Request("http://127.0.0.1/upload", {
+      method: "POST",
+      body,
+      ...(contentType ? { headers: { "content-type": contentType } } : {}),
+    });
+
+  test("a body that never ends is cancelled at the deadline and is a 408", async () => {
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("--zz\r\n"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const startedAt = performance.now();
+    const read = readUploadFormWithin(requestOf(endless, "multipart/form-data; boundary=zz"), 100);
+    await expect(read).rejects.toBeInstanceOf(RequestTimeoutError);
+    await expect(read).rejects.toMatchObject({ status: 408 });
+    expect(performance.now() - startedAt).toBeGreaterThanOrEqual(95);
+    expect(cancelled).toBe(true);
+  });
+
+  test("a body that ends in time parses as before", async () => {
+    const form = new FormData();
+    form.set("archive", new File([new Uint8Array(4096).fill(7)], "src.zip"));
+    form.set("note", "kept");
+    const parsed = await readUploadFormWithin(requestOf(form), 5_000);
+    const file = parsed.get("archive") as File;
+    expect(file.name).toBe("src.zip");
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array(4096).fill(7));
+    expect(parsed.get("note")).toBe("kept");
+  });
+
+  test("a body past the cap is cancelled and is a 413, the server's 106 MiB cap by default", async () => {
+    let cancelled = false;
+    let sent = 0;
+    // An endless producer: only the cap ends the read.
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += MIB;
+        controller.enqueue(new Uint8Array(MIB));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const read = readUploadFormWithin(requestOf(endless, "multipart/form-data; boundary=zz"), 30_000);
+    await expect(read).rejects.toBeInstanceOf(PayloadTooLargeError);
+    await expect(read).rejects.toThrow("106 MiB");
+    expect(cancelled).toBe(true);
+    // The read stopped at the first chunk past the cap, give or take what the stream had queued.
+    expect(sent).toBeLessThanOrEqual(110 * MIB);
+  });
+
+  // A multipart body of `parts` tiny fields.
+  const multipartOf = (boundary: string, parts: number) =>
+    Array.from({ length: parts }, (_, i) => `--${boundary}\r\nContent-Disposition: form-data; name="f${i}"\r\n\r\nv${i}\r\n`).join("") +
+    `--${boundary}--\r\n`;
+
+  // A body source that records whether it was read or cancelled; it is read only when asked.
+  function trackedSource(chunks: (string | Uint8Array)[], delayMs = 0) {
+    const state = { pulls: 0, cancelled: false };
+    const queue = chunks.map((chunk) => (typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk));
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          state.pulls += 1;
+          if (delayMs) await Bun.sleep(delayMs);
+          const next = queue.shift();
+          if (next) controller.enqueue(next);
+          else controller.close();
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { stream, state };
+  }
+
+  test("anything but multipart/form-data with a valid boundary is a 415, cancelled before any read", async () => {
+    const refusedTypes = [
+      "application/x-www-form-urlencoded",
+      null,
+      "multipart/form-data",
+      "multipart/form-data; boundary=",
+      "multipart/form-data; boundary=a{b}",
+      `multipart/form-data; boundary=${"b".repeat(71)}`,
+      'multipart/form-data; boundary="ends with space "',
+      "multipart/form-data; boundary=one; boundary=two",
+      "text/plain; boundary=zz",
+    ];
+    for (const contentType of refusedTypes) {
+      const { stream, state } = trackedSource(["archive=x"]);
+      const read = readUploadFormWithin(requestOf(stream, contentType ?? undefined), 5_000);
+      await expect(read).rejects.toBeInstanceOf(UnsupportedMediaTypeError);
+      await expect(read).rejects.toMatchObject({ status: 415, message: "Upload must be multipart/form-data." });
+      expect(state).toEqual({ pulls: 0, cancelled: true });
+    }
+  });
+
+  test("a quoted boundary, a 70-character one and a media type in any case are accepted", async () => {
+    for (const [boundary, header] of [
+      ["a b'c(1)+_,-./:=?", 'multipart/form-data; boundary="a b\'c(1)+_,-./:=?"'],
+      ["z".repeat(70), `multipart/form-data; boundary=${"z".repeat(70)}`],
+      ["zz", "Multipart/Form-Data; BOUNDARY=zz; charset=utf-8"],
+    ] as const) {
+      const form = await readUploadFormWithin(requestOf(trackedSource([multipartOf(boundary, 2)]).stream, header), 5_000);
+      expect([...form.keys()]).toEqual(["f0", "f1"]);
+    }
+  });
+
+  test("a form with more parts than the cap is a 400, cancelled, and no form is returned", async () => {
+    const { stream, state } = trackedSource([multipartOf("zz", MAX_UPLOAD_FORM_PARTS + 1), "never read"]);
+    const read = readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("Upload form has too many fields; nothing was kept.");
+    await expect(read).rejects.not.toBeInstanceOf(TypeError);
+    expect(state.cancelled).toBe(true);
+  });
+
+  test("a delimiter cut between two chunks is counted once", async () => {
+    // Every delimiter is cut after its third byte, so each one spans two chunks.
+    const cutAtDelimiters = (body: string, boundary: string) => {
+      const chunks: string[] = [];
+      let from = 0;
+      for (let at = body.indexOf(`--${boundary}`); at !== -1; at = body.indexOf(`--${boundary}`, at + 1)) {
+        chunks.push(body.slice(from, at + 3));
+        from = at + 3;
+      }
+      return [...chunks, body.slice(from)];
+    };
+    const boundary = "cut-here-boundary";
+    const header = `multipart/form-data; boundary=${boundary}`;
+    const atCap = cutAtDelimiters(multipartOf(boundary, MAX_UPLOAD_FORM_PARTS), boundary);
+    expect(atCap.length).toBe(MAX_UPLOAD_FORM_PARTS + 2);
+    const form = await readUploadFormWithin(requestOf(trackedSource(atCap).stream, header), 5_000);
+    expect([...form.keys()]).toHaveLength(MAX_UPLOAD_FORM_PARTS);
+
+    const overCap = cutAtDelimiters(multipartOf(boundary, MAX_UPLOAD_FORM_PARTS + 1), boundary);
+    const { stream, state } = trackedSource(overCap);
+    await expect(readUploadFormWithin(requestOf(stream, header), 5_000)).rejects.toThrow("too many fields");
+    expect(state.cancelled).toBe(true);
+  });
+
+  test("an archive whose bytes hold the boundary mid-line is one part, read byte for byte however the body is cut", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-boundary-zip-"));
+    try {
+      const zip = zipHoldingBoundary(tmp);
+      expect(occurrences(zip, `--${BOUNDARY_IN_ZIP}`)).toBeGreaterThan(MAX_UPLOAD_FORM_PARTS + 1);
+      const body = Buffer.from(archiveBody(BOUNDARY_IN_ZIP, zip));
+      const dashBoundary = `--${BOUNDARY_IN_ZIP}`;
+      // Cut right after every boundary, so the bytes that tell a delimiter from content come later. Each
+      // chunk is a copy of its own.
+      const cutAfterBoundaries: Uint8Array[] = [];
+      let from = 0;
+      for (let at = body.indexOf(dashBoundary); at !== -1; at = body.indexOf(dashBoundary, at + 1)) {
+        cutAfterBoundaries.push(new Uint8Array(body.subarray(from, at + dashBoundary.length)));
+        from = at + dashBoundary.length;
+      }
+      cutAfterBoundaries.push(new Uint8Array(body.subarray(from)));
+      const oneByteEach = Array.from(body, (byte) => new Uint8Array([byte]));
+      for (const chunks of [[new Uint8Array(body)], cutAfterBoundaries, oneByteEach]) {
+        const form = await readUploadFormWithin(
+          requestOf(trackedSource(chunks).stream, `multipart/form-data; boundary=${BOUNDARY_IN_ZIP}`),
+          5_000,
+        );
+        expect([...form.keys()]).toEqual(["archive"]);
+        const file = form.get("archive") as File;
+        expect(file.name).toBe("src.zip");
+        expect(new Uint8Array(await file.arrayBuffer())).toEqual(zip);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("delimiters a looser parser might read still count: after a bare LF, mid-line, or past the close", async () => {
+    const over = MAX_UPLOAD_FORM_PARTS + 1;
+    for (const body of [
+      multipartOf("zz", over).replaceAll("\r\n", "\n"),
+      multipartOf("zz", over).replaceAll("\r\n--zz", "--zz"),
+      multipartOf("zz", 1) + multipartOf("zz", MAX_UPLOAD_FORM_PARTS),
+    ]) {
+      const { stream, state } = trackedSource([body]);
+      await expect(readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), 5_000)).rejects.toThrow(
+        "Upload form has too many fields; nothing was kept.",
+      );
+      expect(state.cancelled).toBe(true);
+    }
+  });
+
+  test("a boundary in the body's last bytes is judged at its end", async () => {
+    // Five openings, the most the cap allows, then a boundary the body ends on, its next bytes never sent.
+    const body = multipartOf("zz", MAX_UPLOAD_FORM_PARTS + 1).replaceAll("\r\n--zz", "--zz").slice(0, -"--\r\n".length);
+    expect(body.endsWith("--zz")).toBe(true);
+    const read = readUploadFormWithin(requestOf(trackedSource([body]).stream, "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("Upload form has too many fields; nothing was kept.");
+  });
+
+  test("without a deadline (null or Infinity) no timer is set: a body that arrives late still parses", async () => {
+    for (const deadlineMs of [null, Number.POSITIVE_INFINITY]) {
+      // Each chunk waits 30 ms: a timer set from Infinity would fire at once and fail the read.
+      const { stream } = trackedSource([multipartOf("zz", 1)], 30);
+      const form = await readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), deadlineMs);
+      expect(form.get("f0")).toBe("v0");
+    }
+  });
+
+  test("a body that is not multipart is a plain 400 error, not a server fault", async () => {
+    const read = readUploadFormWithin(requestOf("not a form", "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("not valid multipart form data");
+    await expect(read).rejects.not.toBeInstanceOf(TypeError);
+  });
 });
 
 describe("Bounded helper output", () => {
@@ -687,5 +1138,36 @@ describe("Bounded helper output", () => {
     await expect(read).rejects.toBeInstanceOf(PayloadTooLargeError);
     expect(overflows).toBe(1);
     expect(cancelled).toBe(true);
+  });
+
+  // A plain Error is answered 400 like every other helper failure; a parse error must not leak through.
+  function failureOf(stdout: string, code: number): Error {
+    try {
+      parseHelperResult(stdout, code);
+    } catch (err) {
+      return err as Error;
+    }
+    throw new Error("expected a helper failure");
+  }
+
+  test("a failed helper's result cut short, then its error line, gives that error", () => {
+    const err = failureOf('{"files": {"src/a.ts": "export const a\n{"error": "MemoryError: the import exceeds the memory limit of this run."}', 1);
+    expect(err.constructor).toBe(Error);
+    expect(err.message).toBe("MemoryError: the import exceeds the memory limit of this run.");
+  });
+
+  test("a failed helper whose output does not parse at all is a short, plain helper failure", () => {
+    for (const stdout of ['{"files": {"src/a.ts": "export const a', '{"files": {}}\nTraceback (most recent call last)', '{"files": {}}']) {
+      const err = failureOf(stdout, 1);
+      expect(err.constructor).toBe(Error);
+      expect(err.message).toBe("OpenShell helper failed (1); its result could not be read.");
+      expect(err.message).not.toContain("src/a.ts");
+    }
+  });
+
+  test("a successful helper's result and a failed helper's lone error line read as before", () => {
+    expect(parseHelperResult<{ fileCount: number }>('{"fileCount": 2}', 0)).toEqual({ fileCount: 2 });
+    expect(failureOf('\n{"error": "ValueError: bad archive"}', 1).message).toBe("ValueError: bad archive");
+    expect(failureOf('{"error": "ValueError: bad archive"}', 0).message).toBe("ValueError: bad archive");
   });
 });
