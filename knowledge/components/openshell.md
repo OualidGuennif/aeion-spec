@@ -64,12 +64,14 @@ files in RAM only; registered projects get read-only (`0444`) files under
   finishes after its invite session ended is refused instead of kept in RAM with no owner.
 - A quarantine or sandbox helper that runs past 180 s is killed and the import fails.
 - All invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
-  contents). Before its helper starts, an invite import reserves the most one quarantine can keep
-  (250 MiB, the expanded-size ceiling); it is refused with 429 when kept snapshots, other reservations
-  and its own would pass the budget, so at most two invite imports run at once. An upload reserves
-  before its body is read. The reservation is released however the import ends; a kept result turns
-  it into its real bytes in one step, so keeping never fails on the budget. Replacement, logout and
-  expiry release the kept bytes.
+  contents), enforced when a result is kept. Reservations only admit: before its helper starts, an
+  invite import reserves 250 MiB (the raw expanded-size ceiling) and is refused with 429 when kept
+  snapshots, other reservations and its own would pass the budget, so at most two invite imports run
+  at once; an upload reserves before its body is read. The reservation is released however the import
+  ends. At keep time the real bytes (re-encoded text can exceed the raw size), net of the project's
+  replaced snapshot, plus other imports' reservations must fit the budget, or the import is refused
+  with 429, nothing is kept and the previous snapshot stays; a result within its reservation always
+  fits. Replacement, logout and expiry release the kept bytes.
 
 ## Determinism
 

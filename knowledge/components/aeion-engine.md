@@ -119,7 +119,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (44 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (46 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope

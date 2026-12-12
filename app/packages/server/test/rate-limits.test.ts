@@ -387,6 +387,67 @@ describe("Invite snapshot RAM budget", () => {
     expect(inviteSnapshotBytes()).toBe(usedBase);
   }, 60_000);
 
+  test("a result larger than its reservation that would pass the budget is refused; the previous snapshot stays", () => {
+    const owner = `inv_sess_over_${crypto.randomUUID()}`;
+    // One shared 1 MiB string: counted once per file, stored once.
+    const mib = "x".repeat(1024 * 1024);
+    const files = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`f${i}.txt`, mib]));
+    const entry = (fileMap: Record<string, string>) => ({
+      sessionMode: "invite" as const,
+      ownerSessionId: owner,
+      files: fileMap,
+      summary: {} as OpenShellScanSummary,
+    });
+    const usedBase = inviteSnapshotBytes();
+    const reservedBase = inviteImportBytesReservedNow();
+    try {
+      keepInviteSnapshot("proj_over_a", entry({ "a.txt": "x".repeat(95) }), reserveInviteImport());
+      const other = reserveInviteImport();
+      const mine = reserveInviteImport();
+      try {
+        // 270 MiB is more than the 250 MiB reserved, and with the other 250 MiB it passes 512 MiB.
+        expect(() => keepInviteSnapshot("proj_over_a", entry(files(270)), mine)).toThrow(TooManyRequestsError);
+        expect(mine.open).toBe(false);
+        expect(inviteImportBytesReservedNow()).toBe(reservedBase + MAX_IMPORT_KEPT_BYTES);
+        expect(inviteSnapshotBytes()).toBe(usedBase + 100);
+        expect(listSandboxFiles("proj_over_a")).toEqual(["a.txt"]);
+      } finally {
+        releaseInviteImport(other);
+        releaseInviteImport(mine);
+      }
+    } finally {
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+  });
+
+  test("a result within its reservation is kept even when other reservations fill the rest", () => {
+    const owner = `inv_sess_within_${crypto.randomUUID()}`;
+    const mib = "x".repeat(1024 * 1024);
+    // 249 files of 1 MiB plus their short paths stay under the 250 MiB reservation.
+    const fileMap = Object.fromEntries(Array.from({ length: 249 }, (_, i) => [`f${i}.txt`, mib]));
+    const usedBase = inviteSnapshotBytes();
+    const reservedBase = inviteImportBytesReservedNow();
+    const other = reserveInviteImport();
+    const mine = reserveInviteImport();
+    try {
+      expect(() => reserveInviteImport()).toThrow(TooManyRequestsError);
+      keepInviteSnapshot(
+        "proj_within_a",
+        { sessionMode: "invite", ownerSessionId: owner, files: fileMap, summary: {} as OpenShellScanSummary },
+        mine,
+      );
+      expect(inviteSnapshotBytes()).toBeGreaterThan(usedBase + 249 * 1024 * 1024);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase + MAX_IMPORT_KEPT_BYTES);
+    } finally {
+      releaseInviteImport(other);
+      clearInviteSandboxes(owner);
+    }
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+  });
+
   test("a kept import turns its reservation into its real bytes; replacement and teardown release them", () => {
     const owner = `inv_sess_budget_${crypto.randomUUID()}`;
     const entry = (text: string) => ({

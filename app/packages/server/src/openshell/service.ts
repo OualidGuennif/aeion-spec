@@ -80,7 +80,8 @@ function dropSnapshot(projectId: string): void {
   snapshotRegistry.delete(projectId);
 }
 
-// The most one quarantine can keep: MAX_EXPANDED_BYTES in app/openshell/quarantine.py.
+// Admission estimate of one import's raw bytes (MAX_EXPANDED_BYTES in app/openshell/quarantine.py), not an
+// upper bound on what it keeps: re-encoded text can grow; the check in keepInviteSnapshot is the hard bound.
 export const MAX_IMPORT_KEPT_BYTES = 250 * 1024 * 1024;
 let inviteImportBytesReserved = 0;
 
@@ -112,11 +113,20 @@ export function releaseInviteImport(reservation: ImportReservation | null): void
   inviteImportBytesReserved -= reservation.bytes;
 }
 
-/** Keeps an invite snapshot in RAM, replacing the project's previous one, against its open reservation. */
+/**
+ * Keeps an invite snapshot in RAM, replacing the project's previous one, and releases its reservation.
+ * Throws TooManyRequestsError, keeping nothing and leaving the previous snapshot, when the real bytes
+ * with other imports' reservations would pass the budget.
+ */
 export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry, reservation: ImportReservation): void {
   const bytes = snapshotBytes(entry.files);
-  // One synchronous step turns the reservation into the real bytes, so keeping never fails on the budget.
+  // The reservation only admitted the import; the budget is enforced here, on the real bytes.
   releaseInviteImport(reservation);
+  const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
+  // A result within its reservation always fits: admission kept used + reserved within the budget.
+  if (inviteSnapshotBytesUsed - replacedBytes + bytes + inviteImportBytesReserved > INVITE_SNAPSHOT_BUDGET_BYTES) {
+    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
+  }
   dropSnapshot(projectId);
   snapshotRegistry.set(projectId, { ...entry, bytes });
   inviteSnapshotBytesUsed += bytes;
