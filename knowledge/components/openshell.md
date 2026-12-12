@@ -86,14 +86,24 @@ files in RAM only; registered projects get read-only (`0444`) files under
   is refused with 429, and the slot and the session mark are released however the import ends. The
   upload route takes the slot before it reads the body and holds it through validation, quarantine
   and keep; a GitHub import takes it itself, and the shared archive ingest never takes it.
-- An invite upload reads its body, inside the slot, under one overall deadline of 120 s
+- Every upload, invite or signed-in, reads its body through `readUploadFormWithin`, which passes it
+  straight to the form parser and refuses, cancelling the body so nothing more is read:
+  - anything but `multipart/form-data` with one valid boundary (RFC 2046: 1 to 70 characters from
+    `0-9A-Za-z'()+_,-./:=?` and space, not ending in a space), with 415 (`Upload must be
+    multipart/form-data.`) before any byte is read; the parser gets a header rebuilt from the checked
+    boundary, never the client's own value, since it would also build fields from other form types;
+  - more than 4 parts (`MAX_UPLOAD_FORM_PARTS`; the web client sends one, `archive`), with 400
+    (`Upload form has too many fields; nothing was kept.`). The delimiters are counted as the body
+    streams, one cut between two chunks once, and the read stops past 5 (4 openings and the close):
+    an upper bound on the parts the parser would build, which it builds before the route looks;
+  - more than 106 MiB, with 413, a bound that holds through `app.handle`, where
+    `maxRequestBodySize` does not apply; and a body that is not valid multipart, with 400.
+- An invite upload also reads its body, inside the slot, under one overall deadline of 120 s
   (`INVITE_UPLOAD_BODY_DEADLINE_MS`), so a body that keeps arriving slowly cannot hold the slot and
-  every other invite import with it. Past the deadline the body is cancelled, so nothing more is read,
-  the answer is 408 (`Upload did not finish within 120 s; nothing was kept.`) and the slot is
-  released; the project's previous snapshot and stored summary stay as they were. The body passes
-  straight to the form parser through `readUploadFormWithin`, which also cancels it past 106 MiB with
-  a 413 (a bound that holds through `app.handle`, where `maxRequestBodySize` does not apply) and
-  answers 400 to a body that is not valid multipart. Authenticated uploads read their body as before.
+  every other invite import with it. Past the deadline the body is cancelled, the answer is 408
+  (`Upload did not finish within 120 s; nothing was kept.`) and the slot is released; the project's
+  previous snapshot and stored summary stay as they were. A signed-in upload holds no shared slot and
+  has no deadline: no timer is set for it.
 - The API bounds every request body at 106 MiB itself (`maxRequestBodySize`), since a streamed body
   through the web proxy carries no `content-length`; the proxy forwards at most 105 MiB.
 - One invite import in flight holds at most: the body as the form parser buffers it (106 MiB, no

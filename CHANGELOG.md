@@ -15,13 +15,16 @@ dates them at release time. Spec: knowledge/policies/engineering.md
   stays until its replacement is kept. The API bounds request bodies at 106 MiB. Forwarded addresses
   count only behind `AEION_TRUSTED_PROXY_HOPS` configured proxies, and the API warns once at startup
   when that is 0.
-- An invite upload now reads its body within 120 s of taking the import slot (`408` past it, nothing
-  kept, slot released) and within 106 MiB even through `app.handle` (`413`). The per-import bound stays
-  about 0.8 GiB, and queued uploads hold no body bytes (Bun applies backpressure), so invite RAM stays
-  within about 1.3 GiB. Kept invite snapshots count against the 512 MiB budget at their in-memory size
-  instead of UTF-8 bytes: 2 bytes per code unit for every string of a result whose helper output held
-  any non-ASCII character (Bun then decodes it as UTF-16), otherwise 1 per character for a Latin-1
-  string. A failed helper whose output does not parse ends in a plain import failure (`400`).
+- Uploads, invite and signed-in alike, now accept only `multipart/form-data` with a valid boundary
+  (`415` otherwise, before the body is read) and at most 4 form parts, counted while the body streams
+  (`400` past them), within 106 MiB even through `app.handle` (`413`). An invite upload also reads its
+  body within 120 s of taking the import slot (`408` past it, nothing kept, slot released). The
+  per-import bound stays about 0.8 GiB, and queued uploads hold no body bytes (Bun applies
+  backpressure), so invite RAM stays within about 1.3 GiB. Kept invite snapshots count against the
+  512 MiB budget at their in-memory size instead of UTF-8 bytes: 2 bytes per code unit for every
+  string of a result whose helper output held any non-ASCII character (Bun then decodes it as UTF-16),
+  otherwise 1 per character for a Latin-1 string. A failed helper whose output does not parse ends in
+  a plain import failure (`400`).
 
 ## [0.2.4] - 2026-11-18
 

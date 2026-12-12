@@ -317,26 +317,58 @@ export async function readBoundedUploadBytes(
 // The most the upload route reads of a body: the 100 MiB archive, its multipart framing and slack. The
 // server's maxRequestBodySize says the same, but does not apply to a request handed to app.handle.
 export const MAX_UPLOAD_BODY_BYTES = 106 * MIB;
+// The web client sends one part, `archive`; the parser builds every part before the route looks at it.
+export const MAX_UPLOAD_FORM_PARTS = 4;
 // An invite upload holds the one import slot while its body arrives, so the whole read has a deadline.
 export const INVITE_UPLOAD_BODY_DEADLINE_MS = 120_000;
 let inviteUploadBodyDeadlineMs = INVITE_UPLOAD_BODY_DEADLINE_MS;
 
-/** Sets the deadline readUploadFormWithin uses by default; no argument restores 120 s. */
+/** The deadline of an invite upload's body read: 120 s, unless a test changed it. */
+export function inviteUploadDeadlineMs(): number {
+  return inviteUploadBodyDeadlineMs;
+}
+
+/** Sets the deadline inviteUploadDeadlineMs returns; no argument restores 120 s. */
 export function setInviteUploadDeadlineForTests(ms = INVITE_UPLOAD_BODY_DEADLINE_MS): void {
   inviteUploadBodyDeadlineMs = ms;
 }
 
+// RFC 2046: 1 to 70 characters from this set, the last one not a space.
+const MULTIPART_BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+
+/** The boundary of a `multipart/form-data` content type, or null for any other type or an invalid boundary. */
+function multipartBoundary(contentType: string | null): string | null {
+  const [mediaType, ...params] = (contentType ?? "").split(";");
+  if (mediaType!.trim().toLowerCase() !== "multipart/form-data") return null;
+  const boundaries = params
+    .map((param) => param.trim())
+    .filter((param) => param.slice(0, param.indexOf("=")).trim().toLowerCase() === "boundary")
+    .map((param) => param.slice(param.indexOf("=") + 1).trim());
+  // A second boundary parameter is ambiguous: refused rather than guessed.
+  if (boundaries.length !== 1) return null;
+  let boundary = boundaries[0]!;
+  if (boundary.length >= 2 && boundary.startsWith('"') && boundary.endsWith('"')) boundary = boundary.slice(1, -1);
+  return MULTIPART_BOUNDARY.test(boundary) ? boundary : null;
+}
+
 /**
- * Parses a multipart upload whose body must arrive within `ms` and stay within `maxBytes`. The body
- * passes through to the form parser without a copy of its own; past either bound the source is
- * cancelled, so nothing more is read, and the read fails with a 408 or a 413. A body that is not valid
- * multipart is a plain error (400).
+ * Parses a multipart upload whose body must stay within `maxBytes` and `MAX_UPLOAD_FORM_PARTS` parts,
+ * and arrive within `deadlineMs` when that is a finite number (null: no deadline). Anything but
+ * `multipart/form-data` with a valid boundary is refused with a 415 before the body is read. The body
+ * passes through to the form parser without a copy of its own; past a bound the source is cancelled,
+ * so nothing more is read, and the read fails with a 408 (deadline), a 413 (size) or a 400 (parts). A
+ * body that is not valid multipart is a 400 too.
  */
 export async function readUploadFormWithin(
   request: Request,
-  ms = inviteUploadBodyDeadlineMs,
+  deadlineMs: number | null,
   maxBytes = MAX_UPLOAD_BODY_BYTES,
 ): Promise<FormData> {
+  const boundary = multipartBoundary(request.headers.get("content-type"));
+  if (boundary === null) {
+    request.body?.cancel().catch(() => undefined);
+    throw new UnsupportedMediaTypeError("Upload must be multipart/form-data.");
+  }
   if (!request.body) throw new Error("Missing multipart upload body.");
   const reader = request.body.getReader();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -350,6 +382,11 @@ export async function readUploadFormWithin(
     controller.error(err);
     reader.cancel(err.message).catch(() => undefined);
   };
+  // Every part starts with one delimiter and the close adds one. A delimiter cut between two chunks is
+  // found in the carry, the previous chunk's last bytes, which are too few to hold a whole one.
+  const delimiter = Buffer.from(`--${boundary}`);
+  let carry = Buffer.alloc(0);
+  let delimiters = 0;
   let total = 0;
   const bounded = new ReadableStream<Uint8Array>({
     start(c) {
@@ -369,18 +406,32 @@ export async function readUploadFormWithin(
         stop(new PayloadTooLargeError(`Upload exceeds the ${maxBytes / MIB} MiB body limit; nothing was kept.`));
         return;
       }
+      const window = Buffer.concat([carry, value]);
+      for (let at = window.indexOf(delimiter); at !== -1; at = window.indexOf(delimiter, at + 1)) {
+        delimiters += 1;
+      }
+      if (delimiters > MAX_UPLOAD_FORM_PARTS + 1) {
+        stop(new Error("Upload form has too many fields; nothing was kept."));
+        return;
+      }
+      carry = Buffer.from(window.subarray(Math.max(0, window.length - (delimiter.length - 1))));
       c.enqueue(value);
     },
     cancel(reason) {
       reader.cancel(reason).catch(() => undefined);
     },
   });
-  const deadline = setTimeout(
-    () => stop(new RequestTimeoutError(`Upload did not finish within ${ms / 1000} s; nothing was kept.`)),
-    ms,
-  );
+  // setTimeout treats Infinity as 0: only a finite deadline sets a timer.
+  const deadline =
+    deadlineMs !== null && Number.isFinite(deadlineMs)
+      ? setTimeout(
+          () => stop(new RequestTimeoutError(`Upload did not finish within ${deadlineMs / 1000} s; nothing was kept.`)),
+          deadlineMs,
+        )
+      : undefined;
   try {
-    const contentType = request.headers.get("content-type") ?? "";
+    // The parser gets a header rebuilt from the checked boundary, never the client's own value.
+    const contentType = `multipart/form-data; boundary="${boundary}"`;
     return await new Response(bounded, { headers: { "content-type": contentType } }).formData();
   } catch (err) {
     if (failure) throw failure;
@@ -660,4 +711,8 @@ export class PayloadTooLargeError extends Error {
 
 export class RequestTimeoutError extends Error {
   readonly status = 408;
+}
+
+export class UnsupportedMediaTypeError extends Error {
+  readonly status = 415;
 }

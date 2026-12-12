@@ -34,12 +34,14 @@ import {
   keepInviteSnapshot,
   listSandboxFiles,
   parseHelperResult,
+  MAX_UPLOAD_FORM_PARTS,
   PayloadTooLargeError,
   readHelperOutput,
   readUploadFormWithin,
   RequestTimeoutError,
   runInviteImport,
   setInviteUploadDeadlineForTests,
+  UnsupportedMediaTypeError,
 } from "../src/openshell/service.ts";
 
 const PYTHON_BIN = resolve(import.meta.dir, "../../../../.venv/bin/python");
@@ -682,6 +684,13 @@ describe("Invite upload route", () => {
       const missing = new FormData();
       missing.set("other", "x");
       expect((await upload(missing)).status).toBe(400);
+      // Not multipart: refused before the body is read.
+      const urlencoded = await send(`/api/projects/${projectId}/source/upload`, u, {
+        method: "POST",
+        body: new URLSearchParams({ archive: "x" }),
+      });
+      expect(urlencoded.status).toBe(415);
+      expect(urlencoded.json!.error).toBe("Upload must be multipart/form-data.");
       // Not an archive: the helper fails.
       const broken = new FormData();
       broken.set("archive", new File([new TextEncoder().encode("not an archive")], "src.zip"));
@@ -693,8 +702,36 @@ describe("Invite upload route", () => {
       expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
       expect(inviteSnapshotBytes()).toBe(keptBytes);
 
-      // Both failures released the gate and the session mark: the next upload runs.
+      // The failures released the gate and the session mark: the next upload runs.
       expect((await upload(await validForm())).status).toBe(200);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      await post("/api/auth/logout", { session: u.session });
+    }
+  }, 60_000);
+
+  test("a signed-in upload reads its body through the same caps: one archive is kept, too many parts are a 400", async () => {
+    const reg = await post("/api/auth/register", {
+      body: { email: `upload-${crypto.randomUUID()}@aeion.test`, password: "strong-passphrase-2026!", displayName: "upload" },
+    });
+    expect(reg.status).toBe(200);
+    const u = { session: reg.json!.sessionToken as string, csrf: reg.json!.user.csrfToken as string };
+    const tmp = mkdtempSync(join(tmpdir(), "aeion-auth-zip-"));
+    try {
+      const projectId = await createProject(u, "Signed-in Upload");
+      const zipPath = writeZip(tmp);
+      const upload = (form: FormData) => send(`/api/projects/${projectId}/source/upload`, u, { method: "POST", body: form });
+      expect((await upload(await archiveForm(zipPath))).status).toBe(200);
+      const kept = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(kept.json!.files).toEqual(["src/a.ts"]);
+
+      const crowded = await archiveForm(zipPath);
+      for (let i = 0; i < MAX_UPLOAD_FORM_PARTS; i++) crowded.append(`extra${i}`, "x");
+      const refused = await upload(crowded);
+      expect(refused.status).toBe(400);
+      expect(refused.json!.error).toBe("Upload form has too many fields; nothing was kept.");
+      const after = await send(`/api/projects/${projectId}/source/files`, u);
+      expect(after.json!.openshellSummary).toEqual(kept.json!.openshellSummary);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       await post("/api/auth/logout", { session: u.session });
@@ -851,6 +888,106 @@ describe("Bounded upload body read", () => {
     expect(cancelled).toBe(true);
     // The read stopped at the first chunk past the cap, give or take what the stream had queued.
     expect(sent).toBeLessThanOrEqual(110 * MIB);
+  });
+
+  // A multipart body of `parts` tiny fields.
+  const multipartOf = (boundary: string, parts: number) =>
+    Array.from({ length: parts }, (_, i) => `--${boundary}\r\nContent-Disposition: form-data; name="f${i}"\r\n\r\nv${i}\r\n`).join("") +
+    `--${boundary}--\r\n`;
+
+  // A body source that records whether it was read or cancelled; it is read only when asked.
+  function trackedSource(chunks: string[], delayMs = 0) {
+    const state = { pulls: 0, cancelled: false };
+    const queue = chunks.map((chunk) => new TextEncoder().encode(chunk));
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          state.pulls += 1;
+          if (delayMs) await Bun.sleep(delayMs);
+          const next = queue.shift();
+          if (next) controller.enqueue(next);
+          else controller.close();
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { stream, state };
+  }
+
+  test("anything but multipart/form-data with a valid boundary is a 415, cancelled before any read", async () => {
+    const refusedTypes = [
+      "application/x-www-form-urlencoded",
+      null,
+      "multipart/form-data",
+      "multipart/form-data; boundary=",
+      "multipart/form-data; boundary=a{b}",
+      `multipart/form-data; boundary=${"b".repeat(71)}`,
+      'multipart/form-data; boundary="ends with space "',
+      "multipart/form-data; boundary=one; boundary=two",
+      "text/plain; boundary=zz",
+    ];
+    for (const contentType of refusedTypes) {
+      const { stream, state } = trackedSource(["archive=x"]);
+      const read = readUploadFormWithin(requestOf(stream, contentType ?? undefined), 5_000);
+      await expect(read).rejects.toBeInstanceOf(UnsupportedMediaTypeError);
+      await expect(read).rejects.toMatchObject({ status: 415, message: "Upload must be multipart/form-data." });
+      expect(state).toEqual({ pulls: 0, cancelled: true });
+    }
+  });
+
+  test("a quoted boundary, a 70-character one and a media type in any case are accepted", async () => {
+    for (const [boundary, header] of [
+      ["a b'c(1)+_,-./:=?", 'multipart/form-data; boundary="a b\'c(1)+_,-./:=?"'],
+      ["z".repeat(70), `multipart/form-data; boundary=${"z".repeat(70)}`],
+      ["zz", "Multipart/Form-Data; BOUNDARY=zz; charset=utf-8"],
+    ] as const) {
+      const form = await readUploadFormWithin(requestOf(trackedSource([multipartOf(boundary, 2)]).stream, header), 5_000);
+      expect([...form.keys()]).toEqual(["f0", "f1"]);
+    }
+  });
+
+  test("a form with more parts than the cap is a 400, cancelled, and no form is returned", async () => {
+    const { stream, state } = trackedSource([multipartOf("zz", MAX_UPLOAD_FORM_PARTS + 1), "never read"]);
+    const read = readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), 5_000);
+    await expect(read).rejects.toThrow("Upload form has too many fields; nothing was kept.");
+    await expect(read).rejects.not.toBeInstanceOf(TypeError);
+    expect(state.cancelled).toBe(true);
+  });
+
+  test("a delimiter cut between two chunks is counted once", async () => {
+    // Every delimiter is cut after its third byte, so each one spans two chunks.
+    const cutAtDelimiters = (body: string, boundary: string) => {
+      const chunks: string[] = [];
+      let from = 0;
+      for (let at = body.indexOf(`--${boundary}`); at !== -1; at = body.indexOf(`--${boundary}`, at + 1)) {
+        chunks.push(body.slice(from, at + 3));
+        from = at + 3;
+      }
+      return [...chunks, body.slice(from)];
+    };
+    const boundary = "cut-here-boundary";
+    const header = `multipart/form-data; boundary=${boundary}`;
+    const atCap = cutAtDelimiters(multipartOf(boundary, MAX_UPLOAD_FORM_PARTS), boundary);
+    expect(atCap.length).toBe(MAX_UPLOAD_FORM_PARTS + 2);
+    const form = await readUploadFormWithin(requestOf(trackedSource(atCap).stream, header), 5_000);
+    expect([...form.keys()]).toHaveLength(MAX_UPLOAD_FORM_PARTS);
+
+    const overCap = cutAtDelimiters(multipartOf(boundary, MAX_UPLOAD_FORM_PARTS + 1), boundary);
+    const { stream, state } = trackedSource(overCap);
+    await expect(readUploadFormWithin(requestOf(stream, header), 5_000)).rejects.toThrow("too many fields");
+    expect(state.cancelled).toBe(true);
+  });
+
+  test("without a deadline (null or Infinity) no timer is set: a body that arrives late still parses", async () => {
+    for (const deadlineMs of [null, Number.POSITIVE_INFINITY]) {
+      // Each chunk waits 30 ms: a timer set from Infinity would fire at once and fail the read.
+      const { stream } = trackedSource([multipartOf("zz", 1)], 30);
+      const form = await readUploadFormWithin(requestOf(stream, "multipart/form-data; boundary=zz"), deadlineMs);
+      expect(form.get("f0")).toBe("v0");
+    }
   });
 
   test("a body that is not multipart is a plain 400 error, not a server fault", async () => {

@@ -55,6 +55,7 @@ import {
   clearInviteSandboxes,
   ingestGithubSource,
   ingestUploadedArchive,
+  inviteUploadDeadlineMs,
   listSandboxFiles,
   PayloadTooLargeError,
   probeOpenShellRuntime,
@@ -63,6 +64,7 @@ import {
   readUploadFormWithin,
   RequestTimeoutError,
   runInviteImport,
+  UnsupportedMediaTypeError,
 } from "./openshell/service.ts";
 import { discoverOpenCodeGoModels } from "./relay/context-relay.ts";
 import { MissingVaultCredentialError } from "./relay/flue-runner.ts";
@@ -102,6 +104,7 @@ function mapErrorStatus(err: unknown, code?: string | number): { status: number;
     err instanceof ForbiddenError ||
     err instanceof PayloadTooLargeError ||
     err instanceof RequestTimeoutError ||
+    err instanceof UnsupportedMediaTypeError ||
     err instanceof MissingVaultCredentialError ||
     err instanceof WorkflowGateError ||
     err instanceof ReleaseNotActiveError ||
@@ -502,9 +505,10 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
     const importArchive = async () => {
-      // An invite upload reads its body while holding the one import slot: within a deadline, so a body
-      // that keeps arriving cannot hold every other invite import back.
-      const form = ctx.user.mode === "invite" ? await readUploadFormWithin(request) : await request.formData();
+      // Both modes read a multipart body within the size and part caps. An invite upload also holds the one
+      // import slot while it reads, so its read has a deadline: a body that keeps arriving cannot hold
+      // every other invite import back.
+      const form = await readUploadFormWithin(request, ctx.user.mode === "invite" ? inviteUploadDeadlineMs() : null);
       const file = form.get("archive");
       if (!(file instanceof Blob)) {
         set.status = 400;
