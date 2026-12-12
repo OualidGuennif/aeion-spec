@@ -121,8 +121,8 @@ files in RAM only; registered projects get read-only (`0444`) files under
   Measured with the invite payload, `aeion-spec` (4.7 MiB pack, 1,707 files, 2 s), `pallets/flask`
   (0.8 MiB, 236 files, 1 s), `rails/rails` (12.4 MiB, 5,050 files, 5 s), `django/django` (12.0 MiB,
   7,109 files, 5 s) and `facebook/react` (11.0 MiB, 7,324 files, 5 s) were kept, with a peak helper
-  RSS of 26 to 81 MiB; `golang/go` (38.7 MiB pack, 16,795 files) and `microsoft/TypeScript`
-  (39.6 MiB, 70,172 files) cloned within the cap (peak 69 and 99 MiB) and were then refused by the
+  RSS of 26 to 80 MiB; `golang/go` (38.7 MiB pack, 16,795 files) and `microsoft/TypeScript`
+  (39.6 MiB, 70,172 files) cloned within the cap (peak 68 and 97 MiB) and were then refused by the
   39 MiB output share. The output share is the working limit, at about 60 MB of checked-out source:
   django and react (61 MB each) already use 38.3 to 38.6 MiB of it. Larger sources need a signed-in
   import.
