@@ -16,6 +16,8 @@ sources:
     title: "Argon2id auth, CSRF double-submit protection, and volatile Invite Mode"
   - resource: ../../app/packages/server/src/auth/limits.ts
     title: "Pre-auth rate limits, per-email login backoff and the password hashing gate"
+  - resource: ../../app/packages/server/src/http/body-policy.ts
+    title: "Request body policy: JSON only, 1 MiB, applied before any session check"
   - resource: ../../app/packages/server/src/db/repository.ts
     title: "SQLite persistent and volatile in-memory repositories"
   - resource: ../../app/packages/server/src/vault/crypto.ts
@@ -35,7 +37,7 @@ sources:
   - resource: ../../app/packages/server/test/review-fixes.test.ts
     title: "Review fixes: fail-closed review, card gates, seal, slug and vault purpose tests"
   - resource: ../../app/packages/server/test/rate-limits.test.ts
-    title: "Pre-auth limits, invite cap, login backoff, hashing gate, upload deadline and snapshot budget tests"
+    title: "Pre-auth limits, body policy, invite cap, login backoff, hashing gate, upload deadline and snapshot budget tests"
   - resource: ../../app/tests/test_platform_python.py
     title: "Python quarantine & AxiomSpec 0.3 contract tests"
 ---
@@ -82,6 +84,15 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
   gate, invite import gate, invite upload body deadline, snapshot budget) do not depend on client
   identity; the import gate, the 120 s body deadline (408) and the budget are owned by
   [OpenShell](openshell.md).
+- Every route's body goes through one policy (`http/body-policy.ts`), run in Elysia's parse step,
+  before the handler checks the session and before the schema is validated: a body must be
+  `application/json` (415 otherwise, cancelled unread) and at most 1 MiB (`MAX_JSON_BODY_BYTES`; 413,
+  refused unread when its declared length is over, otherwise cancelled at the first chunk past it).
+  The largest body a client sends, an interview turn or a card update with its decision answers, is
+  tens of KiB. A request without a body, with an empty one, or whose body has no content type (that
+  body is never read, as before) parses to no body, and a route that needs one answers 422. The
+  archive upload is the one route that reads its own body, within its own bounds (see
+  [OpenShell](openshell.md)).
 - The client key is the socket peer. `AEION_TRUSTED_PROXY_HOPS` (a non-negative integer, default 0;
   anything invalid is 0) counts the reverse proxies in front of Next that append to `X-Forwarded-For`;
   Next itself never appends. Only when it is above 0 and the peer is loopback is the entry at
@@ -126,7 +137,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (74 tests, including `review-fixes.test.ts`
+- [ ] `(cd app && bun test packages/server/test)` passes (78 tests, including `review-fixes.test.ts`
   and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 

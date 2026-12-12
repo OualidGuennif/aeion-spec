@@ -1,7 +1,7 @@
 // Spec: knowledge/components/aeion-engine.md
-// The bounds on pre-auth endpoints: per-client windows counted before the body is parsed, the invite
-// cap, the login backoff, the hashing gate, the invite import gate, the invite upload body read and the
-// kept-snapshot budget.
+// The bounds on pre-auth endpoints: per-client windows counted before the body is parsed, the request
+// body policy, the invite cap, the login backoff, the hashing gate, the invite import gate, the invite
+// upload body read and the kept-snapshot budget.
 
 process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
@@ -26,6 +26,7 @@ import {
 } from "../src/auth/limits.ts";
 import { loginUser, UnauthorizedError } from "../src/auth/service.ts";
 import { createInviteWorkspace, getInviteCount, MAX_ACTIVE_INVITES, StoreRepository } from "../src/db/repository.ts";
+import { MAX_JSON_BODY_BYTES } from "../src/http/body-policy.ts";
 import {
   clearInviteSandboxes,
   ingestGithubSource,
@@ -1169,5 +1170,131 @@ describe("Bounded helper output", () => {
     expect(parseHelperResult<{ fileCount: number }>('{"fileCount": 2}', 0)).toEqual({ fileCount: 2 });
     expect(failureOf('\n{"error": "ValueError: bad archive"}', 1).message).toBe("ValueError: bad archive");
     expect(failureOf('{"error": "ValueError: bad archive"}', 0).message).toBe("ValueError: bad archive");
+  });
+});
+
+describe("Request body policy", () => {
+  // A request body that records whether it was read or cancelled; it is read only when asked.
+  function trackedBody(chunks: string[]) {
+    const state = { pulls: 0, cancelled: false };
+    const queue = chunks.map((chunk) => new TextEncoder().encode(chunk));
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          state.pulls += 1;
+          const next = queue.shift();
+          if (next) controller.enqueue(next);
+          else controller.close();
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { stream, state };
+  }
+
+  async function sendRaw(method: string, path: string, body: BodyInit | null, headers: Record<string, string> = {}) {
+    const res = await app.handle(new Request(`http://127.0.0.1${path}`, { method, headers, body }));
+    return { status: res.status, json: (await res.json().catch(() => null)) as Record<string, any> | null };
+  }
+
+  const loginBody = JSON.stringify({ email: "nobody@aeion.test", password: "wrong-passphrase-1" });
+
+  test("a body that is not JSON is a 415 on every route, signed in or not, cancelled before any read", async () => {
+    const routes = [
+      ["POST", "/api/auth/login"],
+      ["POST", "/api/auth/register"],
+      // Signed-in routes, called without a session: the body is refused before the session is checked.
+      ["POST", "/api/projects"],
+      ["PATCH", "/api/projects/p1/cards/c1"],
+      ["POST", "/api/v1/builder/projects/demo/feedback"],
+      // A route that takes no body.
+      ["POST", "/api/auth/logout"],
+    ] as const;
+    const types = [
+      "application/x-www-form-urlencoded",
+      "multipart/form-data; boundary=zz",
+      "text/plain;charset=UTF-8",
+      "application/octet-stream",
+    ];
+    for (const [method, path] of routes) {
+      for (const contentType of types) {
+        const { stream, state } = trackedBody(["a=1&b=2"]);
+        const res = await sendRaw(method, path, stream, { "content-type": contentType });
+        expect(res.status).toBe(415);
+        expect(res.json!.error).toBe("Request body must be application/json.");
+        expect(state).toEqual({ pulls: 0, cancelled: true });
+      }
+    }
+  });
+
+  test("a JSON body past 1 MiB is a 413: when declared, before any read; when streamed, at the first chunk past it", async () => {
+    const declared = trackedBody(["{}"]);
+    const refused = await sendRaw("POST", "/api/auth/login", declared.stream, {
+      "content-type": "application/json",
+      "content-length": String(MAX_JSON_BODY_BYTES + 1),
+    });
+    expect(refused.status).toBe(413);
+    expect(refused.json!.error).toBe("Request body exceeds the 1 MiB limit.");
+    expect(declared.state).toEqual({ pulls: 0, cancelled: true });
+
+    // One byte past the bound, with its length declared by the request itself.
+    const overByOne = await sendRaw("POST", "/api/auth/login", loginBody + " ".repeat(MAX_JSON_BODY_BYTES - loginBody.length + 1), {
+      "content-type": "application/json",
+    });
+    expect(overByOne.status).toBe(413);
+
+    // No declared length, on a signed-in route without a session: only the bound ends the read.
+    const CHUNK = 64 * 1024;
+    let sent = 0;
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += CHUNK;
+        controller.enqueue(new Uint8Array(CHUNK).fill(0x20));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const streamed = await sendRaw("POST", "/api/projects", endless, { "content-type": "application/json" });
+    expect(streamed.status).toBe(413);
+    expect(cancelled).toBe(true);
+    // The read stopped at the first chunk past the bound, give or take what the stream had queued.
+    expect(sent).toBeLessThanOrEqual(MAX_JSON_BODY_BYTES + 4 * CHUNK);
+  });
+
+  test("a JSON body within 1 MiB parses as before: parameters, any case, a byte order mark, exactly at the bound", async () => {
+    const atBound = loginBody + " ".repeat(MAX_JSON_BODY_BYTES - loginBody.length);
+    expect(new TextEncoder().encode(atBound).byteLength).toBe(MAX_JSON_BODY_BYTES);
+    for (const [body, contentType] of [
+      [loginBody, "application/json"],
+      [loginBody, "Application/JSON; charset=utf-8"],
+      [`\uFEFF${loginBody}`, "application/json"],
+      [atBound, "application/json"],
+    ] as const) {
+      const res = await sendRaw("POST", "/api/auth/login", body, { "content-type": contentType });
+      // Parsed and validated: the credentials are checked, and are wrong.
+      expect(res.status).toBe(401);
+      expect(res.json!.error).toBe("Invalid email or password.");
+    }
+    // JSON that does not parse is still a plain 400.
+    const malformed = await sendRaw("POST", "/api/auth/login", "{not json", { "content-type": "application/json" });
+    expect(malformed.status).toBe(400);
+    expect(malformed.json!.error).toBe("Request body could not be parsed.");
+  });
+
+  test("nothing to parse is no body: none, an empty JSON one, or one without a content type, which is never read", async () => {
+    // A route that takes no body answers as it did.
+    expect((await sendRaw("POST", "/api/auth/logout", null)).status).toBe(200);
+    expect((await sendRaw("POST", "/api/auth/logout", "", { "content-type": "application/json" })).status).toBe(200);
+    const typeless = trackedBody(["a=1&b=2"]);
+    expect((await sendRaw("POST", "/api/auth/logout", typeless.stream)).status).toBe(200);
+    expect(typeless.state.pulls).toBe(0);
+    // A route that takes a body finds none: a validation error, not a parse error.
+    const empty = await sendRaw("POST", "/api/auth/login", "", { "content-type": "application/json" });
+    expect(empty.status).toBe(422);
   });
 });

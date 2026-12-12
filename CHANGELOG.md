@@ -6,6 +6,9 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+- Every API route except the archive upload now accepts only `application/json` request bodies
+  (`415` otherwise) of at most 1 MiB (`413` past it), checked as the body streams and before the
+  session is checked or the body validated; a body without a content type is not read, as before.
 - Bounded the pre-auth endpoints with per-client rate limits counted before the body is parsed
   (`429` + `Retry-After`), a login backoff per client and email, a 50-workspace invite cap and a
   concurrency limit on password hashing (`app/packages/server/src/auth/limits.ts`). Invite imports run
