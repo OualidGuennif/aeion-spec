@@ -6,7 +6,7 @@ import {
   destroyInviteWorkspace,
   StoreRepository,
 } from "../db/repository.ts";
-import { loginBackoff, passwordHashGate } from "./limits.ts";
+import { loginBackoff, passwordHashGate, type LoginOutcome } from "./limits.ts";
 
 export const SESSION_COOKIE_NAME = "aeion_session";
 
@@ -105,36 +105,40 @@ export async function registerUser(input: {
   };
 }
 
-// Throws TooManyRequestsError while the submitted email is locked out, before any hashing.
-export async function loginUser(input: {
-  email: string;
-  password: string;
-}): Promise<{ rawToken: string; user: SessionUser }> {
-  // A locked email costs no hashing; the lock applies whether or not the account exists.
-  loginBackoff.check(input.email);
-  const existing = StoreRepository.findPersistentUserByEmail(input.email);
-  const hash = existing?.passwordHash ?? (await dummyPasswordHash());
-  const valid = await passwordHashGate.run(() => Bun.password.verify(input.password, hash));
-  if (!existing || !valid) {
-    loginBackoff.recordFailure(input.email);
-    throw new UnauthorizedError("Invalid email or password.");
+// Throws TooManyRequestsError, before any hashing, while this client is locked out for this email.
+export async function loginUser(
+  input: { email: string; password: string },
+  clientKey: string,
+): Promise<{ rawToken: string; user: SessionUser }> {
+  // Reserve the attempt first: a locked pair costs no hashing, whether or not the account exists.
+  const attempt = loginBackoff.begin(clientKey, input.email);
+  let outcome: LoginOutcome = "error";
+  try {
+    const existing = StoreRepository.findPersistentUserByEmail(input.email);
+    const hash = existing?.passwordHash ?? (await dummyPasswordHash());
+    const valid = await passwordHashGate.run(() => Bun.password.verify(input.password, hash));
+    if (!existing || !valid) {
+      outcome = "failure";
+      throw new UnauthorizedError("Invalid email or password.");
+    }
+    outcome = "success";
+    const { rawToken, session } = StoreRepository.createPersistentSession(existing.id);
+    return {
+      rawToken,
+      user: {
+        id: existing.id,
+        email: existing.email,
+        displayName: existing.displayName,
+        mode: "authenticated",
+        expiresAt: session.expiresAt,
+        csrfToken: session.csrfToken,
+        builderTokenPreview: existing.builderTokenPreview,
+      },
+    };
+  } finally {
+    // Always settle: a wrong password counts, any other error only releases the slot.
+    loginBackoff.finish(attempt, outcome);
   }
-  loginBackoff.recordSuccess(input.email);
-  const { rawToken, session } = StoreRepository.createPersistentSession(
-    existing.id,
-  );
-  return {
-    rawToken,
-    user: {
-      id: existing.id,
-      email: existing.email,
-      displayName: existing.displayName,
-      mode: "authenticated",
-      expiresAt: session.expiresAt,
-      csrfToken: session.csrfToken,
-      builderTokenPreview: existing.builderTokenPreview,
-    },
-  };
 }
 
 export function startInviteSession(): {

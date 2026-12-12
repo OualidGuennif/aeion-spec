@@ -80,27 +80,43 @@ function dropSnapshot(projectId: string): void {
   snapshotRegistry.delete(projectId);
 }
 
-/** Throws TooManyRequestsError when the invite budget is already spent, before any helper starts. */
-export function assertInviteSnapshotRoom(budgetBytes = INVITE_SNAPSHOT_BUDGET_BYTES): void {
-  if (inviteSnapshotBytesUsed >= budgetBytes) {
-    throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
-  }
+// The most one quarantine can keep: MAX_EXPANDED_BYTES in app/openshell/quarantine.py.
+export const MAX_IMPORT_KEPT_BYTES = 250 * 1024 * 1024;
+let inviteImportBytesReserved = 0;
+
+export function inviteImportBytesReservedNow(): number {
+  return inviteImportBytesReserved;
+}
+
+/** Worst-case RAM held for one invite import in flight; released once, by keep or by the caller. */
+export interface ImportReservation {
+  bytes: number;
+  open: boolean;
 }
 
 /**
- * Keeps an invite snapshot in RAM, replacing the project's previous one; throws TooManyRequestsError,
- * keeping nothing new, when the budget minus the replaced entry cannot hold it.
+ * Reserves an import's worst-case kept size before its helper starts; throws TooManyRequestsError
+ * when kept snapshots, other reservations and this one would pass the budget.
  */
-export function keepInviteSnapshot(
-  projectId: string,
-  entry: SnapshotEntry,
-  budgetBytes = INVITE_SNAPSHOT_BUDGET_BYTES,
-): void {
-  const bytes = snapshotBytes(entry.files);
-  const replacedBytes = snapshotRegistry.get(projectId)?.bytes ?? 0;
-  if (inviteSnapshotBytesUsed - replacedBytes + bytes > budgetBytes) {
+export function reserveInviteImport(): ImportReservation {
+  if (inviteSnapshotBytesUsed + inviteImportBytesReserved + MAX_IMPORT_KEPT_BYTES > INVITE_SNAPSHOT_BUDGET_BYTES) {
     throw new TooManyRequestsError("Invite import capacity reached; try again later or sign in.", 60);
   }
+  inviteImportBytesReserved += MAX_IMPORT_KEPT_BYTES;
+  return { bytes: MAX_IMPORT_KEPT_BYTES, open: true };
+}
+
+export function releaseInviteImport(reservation: ImportReservation | null): void {
+  if (!reservation?.open) return;
+  reservation.open = false;
+  inviteImportBytesReserved -= reservation.bytes;
+}
+
+/** Keeps an invite snapshot in RAM, replacing the project's previous one, against its open reservation. */
+export function keepInviteSnapshot(projectId: string, entry: SnapshotEntry, reservation: ImportReservation): void {
+  const bytes = snapshotBytes(entry.files);
+  // One synchronous step turns the reservation into the real bytes, so keeping never fails on the budget.
+  releaseInviteImport(reservation);
   dropSnapshot(projectId);
   snapshotRegistry.set(projectId, { ...entry, bytes });
   inviteSnapshotBytesUsed += bytes;
@@ -201,31 +217,39 @@ export async function ingestUploadedArchive(params: {
   ownerSessionId: string;
   filename: string;
   archiveBytes: Uint8Array;
+  // The upload route reserves before reading the body; without one, an invite import reserves here.
+  reservation?: ImportReservation | null;
 }): Promise<OpenShellScanSummary> {
   if (params.archiveBytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new PayloadTooLargeError("Archive exceeds strict 100 MiB ceiling.");
   }
-  // A spent invite budget refuses before the quarantine helper runs.
-  if (params.sessionMode === "invite") assertInviteSnapshotRoom();
-  const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
+  // Reserve before the quarantine helper runs; a full budget refuses here.
+  const ownReservation =
+    params.reservation === undefined && params.sessionMode === "invite" ? reserveInviteImport() : null;
   try {
-    const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
-    const tempArchive = join(tempDir, safeName);
-    writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
-    const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-      action: "quarantine_archive",
-      archivePath: tempArchive,
-      filename: safeName,
-    });
-    return registerQuarantinedSource({
-      projectId: params.projectId,
-      sessionMode: params.sessionMode,
-      ownerSessionId: params.ownerSessionId,
-      sourceKind: "upload",
-      quarantine: q,
-    });
+    const tempDir = mkdtempSync(join(tmpdir(), "aeion-quarantine-"));
+    try {
+      const safeName = basename(params.filename).replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.zip";
+      const tempArchive = join(tempDir, safeName);
+      writeFileSync(tempArchive, params.archiveBytes, { mode: 0o600 });
+      const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
+        action: "quarantine_archive",
+        archivePath: tempArchive,
+        filename: safeName,
+      });
+      return await registerQuarantinedSource({
+        projectId: params.projectId,
+        sessionMode: params.sessionMode,
+        ownerSessionId: params.ownerSessionId,
+        sourceKind: "upload",
+        quarantine: q,
+        reservation: params.reservation ?? ownReservation,
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   } finally {
-    rmSync(tempDir, { recursive: true, force: true });
+    releaseInviteImport(ownReservation);
   }
 }
 
@@ -237,23 +261,28 @@ export async function ingestGithubSource(params: {
   repoUrl: string;
   githubToken?: string;
 }): Promise<OpenShellScanSummary> {
-  // A spent invite budget refuses before the clone runs.
-  if (params.sessionMode === "invite") assertInviteSnapshotRoom();
-  if (params.githubToken) {
-    await verifyGithubTokenScope(params.repoUrl, params.githubToken);
+  // Reserve before the clone runs; a full budget refuses here.
+  const reservation = params.sessionMode === "invite" ? reserveInviteImport() : null;
+  try {
+    if (params.githubToken) {
+      await verifyGithubTokenScope(params.repoUrl, params.githubToken);
+    }
+    const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
+      action: "quarantine_github",
+      repoUrl: params.repoUrl,
+      token: params.githubToken ?? null,
+    });
+    return await registerQuarantinedSource({
+      projectId: params.projectId,
+      sessionMode: params.sessionMode,
+      ownerSessionId: params.ownerSessionId,
+      sourceKind: params.sourceKind,
+      quarantine: q,
+      reservation,
+    });
+  } finally {
+    releaseInviteImport(reservation);
   }
-  const q = await runPythonScript<QuarantineResult>(QUARANTINE_PY, {
-    action: "quarantine_github",
-    repoUrl: params.repoUrl,
-    token: params.githubToken ?? null,
-  });
-  return registerQuarantinedSource({
-    projectId: params.projectId,
-    sessionMode: params.sessionMode,
-    ownerSessionId: params.ownerSessionId,
-    sourceKind: params.sourceKind,
-    quarantine: q,
-  });
 }
 
 async function verifyGithubTokenScope(
@@ -289,8 +318,9 @@ async function registerQuarantinedSource(params: {
   ownerSessionId: string;
   sourceKind: "upload" | "github_public" | "github_private";
   quarantine: QuarantineResult;
+  reservation: ImportReservation | null;
 }): Promise<OpenShellScanSummary> {
-  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine } = params;
+  const { projectId, sessionMode, ownerSessionId, sourceKind, quarantine, reservation } = params;
   const probe =
     sessionMode === "invite"
       ? await probeOpenShellRuntime()
@@ -322,12 +352,16 @@ async function registerQuarantinedSource(params: {
     if (!inviteWorkspaceExists(ownerSessionId)) {
       throw new Error("The invite session ended during the import; nothing was kept.");
     }
+    // Fail closed: an invite import is kept only against its open reservation.
+    if (!reservation?.open) {
+      throw new Error("The import has no memory reservation; nothing was kept.");
+    }
     keepInviteSnapshot(projectId, {
       sessionMode,
       ownerSessionId,
       files: quarantine.files,
       summary,
-    });
+    }, reservation);
   } else {
     dropSnapshot(projectId);
   }

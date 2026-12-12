@@ -1,6 +1,6 @@
 // Spec: knowledge/components/aeion-engine.md
-// The bounds on pre-auth endpoints: per-client windows, the invite cap, the email backoff,
-// the hashing gate and the invite snapshot budget.
+// The bounds on pre-auth endpoints: per-client windows, the invite cap, the login backoff,
+// the hashing gate and the invite snapshot budget with its import reservations.
 
 process.env.AEION_PERSISTENT_DB = ":memory:";
 process.env.AEION_LLM = "mock";
@@ -15,34 +15,41 @@ import {
   ConcurrencyGate,
   FixedWindowLimiter,
   LoginBackoff,
+  readTrustedProxyHops,
   resetAuthLimitsForTests,
   TooManyRequestsError,
 } from "../src/auth/limits.ts";
-import { getInviteCount, MAX_ACTIVE_INVITES } from "../src/db/repository.ts";
+import { loginUser, UnauthorizedError } from "../src/auth/service.ts";
+import { createInviteWorkspace, getInviteCount, MAX_ACTIVE_INVITES } from "../src/db/repository.ts";
 import {
-  assertInviteSnapshotRoom,
   clearInviteSandboxes,
+  ingestGithubSource,
+  ingestUploadedArchive,
+  inviteImportBytesReservedNow,
   inviteSnapshotBytes,
   keepInviteSnapshot,
   listSandboxFiles,
+  MAX_IMPORT_KEPT_BYTES,
+  releaseInviteImport,
+  reserveInviteImport,
 } from "../src/openshell/service.ts";
 
 let nowMs = 1_800_000_000_000;
 
 beforeEach(() => {
   nowMs = 1_800_000_000_000;
-  resetAuthLimitsForTests(() => nowMs);
+  resetAuthLimitsForTests({ clock: () => nowMs, trustedProxyHops: 0 });
 });
 
-// Later test files in the same process start from empty windows and the real clock.
+// Later test files in the same process start from empty windows, the real clock and the configured hops.
 afterEach(() => {
   resetAuthLimitsForTests();
 });
 
-async function post(path: string, opts: { body?: unknown; client?: string; session?: string } = {}) {
+// app.handle has no socket peer, so every request here shares the "unknown" client key.
+async function post(path: string, opts: { body?: unknown; session?: string } = {}) {
   const headers = new Headers();
   if (opts.body !== undefined) headers.set("content-type", "application/json");
-  if (opts.client) headers.set("x-forwarded-for", opts.client);
   if (opts.session) headers.set("x-aeion-session", opts.session);
   const res = await app.handle(
     new Request(`http://localhost${path}`, {
@@ -55,43 +62,78 @@ async function post(path: string, opts: { body?: unknown; client?: string; sessi
   return { status: res.status, json, retryAfter: res.headers.get("retry-after") };
 }
 
+async function registerViaApi(tag: string) {
+  const email = `${tag}-${crypto.randomUUID()}@aeion.test`;
+  const password = "strong-passphrase-2026!";
+  const reg = await post("/api/auth/register", { body: { email, password, displayName: tag } });
+  expect(reg.status).toBe(200);
+  return { email, password };
+}
+
+// The settled outcome of one login, as an HTTP-like status.
+async function loginStatus(email: string, password: string, clientKey: string): Promise<number> {
+  try {
+    await loginUser({ email, password }, clientKey);
+    return 200;
+  } catch (err) {
+    if (err instanceof TooManyRequestsError) return 429;
+    if (err instanceof UnauthorizedError) return 401;
+    throw err;
+  }
+}
+
 describe("Per-client limits on pre-auth endpoints", () => {
-  test("a login burst from one client is refused with Retry-After; another client is not", async () => {
-    // Distinct emails, so the per-email backoff never triggers here.
+  test("a login burst from one client key is refused with Retry-After; another key is not", async () => {
+    // Distinct emails, so the login backoff never triggers here.
     for (let i = 0; i < 10; i++) {
-      const res = await post("/api/auth/login", {
-        body: { email: `burst-${i}@aeion.test`, password: "wrong-passphrase-1" },
-        client: "192.0.2.10",
-      });
+      const res = await post("/api/auth/login", { body: { email: `burst-${i}@aeion.test`, password: "wrong-passphrase-1" } });
       expect(res.status).toBe(401);
     }
-    const refused = await post("/api/auth/login", {
-      body: { email: "burst-x@aeion.test", password: "wrong-passphrase-1" },
-      client: "192.0.2.10",
-    });
+    const refused = await post("/api/auth/login", { body: { email: "burst-x@aeion.test", password: "wrong-passphrase-1" } });
     expect(refused.status).toBe(429);
     expect(refused.retryAfter).toBe("60");
 
-    const other = await post("/api/auth/login", {
-      body: { email: "burst-y@aeion.test", password: "wrong-passphrase-1" },
-      client: "192.0.2.11",
-    });
-    expect(other.status).toBe(401);
+    // The window is per key: another client is still counted from zero.
+    expect(() => clientLimits.login.hit("192.0.2.11")).not.toThrow();
 
     // Once the window elapses the first client is counted afresh.
     nowMs += 60_000;
-    const again = await post("/api/auth/login", {
-      body: { email: "burst-z@aeion.test", password: "wrong-passphrase-1" },
-      client: "192.0.2.10",
-    });
+    const again = await post("/api/auth/login", { body: { email: "burst-z@aeion.test", password: "wrong-passphrase-1" } });
     expect(again.status).toBe(401);
   });
 
-  test("the client key is the rightmost forwarded entry, else the peer, else unknown, and is length-capped", () => {
-    expect(clientKeyFor(new Headers({ "x-forwarded-for": "203.0.113.9, 192.0.2.1" }), "127.0.0.1")).toBe("192.0.2.1");
+  test("forwarded addresses are ignored by default and from a peer that is not loopback", () => {
+    const headers = new Headers({ "x-forwarded-for": "203.0.113.9, 192.0.2.1" });
+    expect(clientKeyFor(headers, "127.0.0.1")).toBe("127.0.0.1");
+    expect(clientKeyFor(headers, undefined)).toBe("unknown");
+    resetAuthLimitsForTests({ clock: () => nowMs, trustedProxyHops: 1 });
+    expect(clientKeyFor(headers, "198.51.100.7")).toBe("198.51.100.7");
+    expect(clientKeyFor(headers, undefined)).toBe("unknown");
+  });
+
+  test("behind trusted hops and a loopback peer, the outermost trusted proxy's entry is the key", () => {
+    resetAuthLimitsForTests({ clock: () => nowMs, trustedProxyHops: 1 });
+    const headers = new Headers({ "x-forwarded-for": "203.0.113.9, 192.0.2.1" });
+    for (const peer of ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"]) {
+      expect(clientKeyFor(headers, peer)).toBe("192.0.2.1");
+    }
     expect(clientKeyFor(new Headers(), "127.0.0.1")).toBe("127.0.0.1");
-    expect(clientKeyFor(new Headers({ "x-forwarded-for": " , " }), undefined)).toBe("unknown");
-    expect(clientKeyFor(new Headers({ "x-forwarded-for": "a".repeat(5000) }), undefined).length).toBe(200);
+    expect(clientKeyFor(new Headers({ "x-forwarded-for": "a".repeat(5000) }), "127.0.0.1").length).toBe(200);
+
+    resetAuthLimitsForTests({ clock: () => nowMs, trustedProxyHops: 2 });
+    expect(clientKeyFor(headers, "127.0.0.1")).toBe("203.0.113.9");
+    // A header shorter than the configured hops falls back to the peer.
+    expect(clientKeyFor(new Headers({ "x-forwarded-for": "192.0.2.1" }), "127.0.0.1")).toBe("127.0.0.1");
+  });
+
+  test("AEION_TRUSTED_PROXY_HOPS accepts only a non-negative integer; anything else is 0", () => {
+    expect(readTrustedProxyHops(undefined)).toBe(0);
+    expect(readTrustedProxyHops("")).toBe(0);
+    expect(readTrustedProxyHops("1")).toBe(1);
+    expect(readTrustedProxyHops(" 2 ")).toBe(2);
+    for (const bad of ["-1", "1.5", "abc", "1e3", "0x1", "99999999999999999999"]) {
+      expect(readTrustedProxyHops(bad)).toBe(0);
+    }
   });
 
   test("the limiter and backoff key maps stay bounded under many distinct keys", () => {
@@ -106,7 +148,7 @@ describe("Per-client limits on pre-auth endpoints", () => {
     expect(limiter.size()).toBe(1);
 
     const backoff = new LoginBackoff(100);
-    for (let i = 0; i < 5_000; i++) backoff.recordFailure(`user-${i}@aeion.test`);
+    for (let i = 0; i < 5_000; i++) backoff.finish(backoff.begin(`client-${i}`, "same@aeion.test"), "failure");
     expect(backoff.size()).toBe(100);
 
     // The shared limiters use the default cap of 10,000 keys.
@@ -119,23 +161,17 @@ describe("Global invite cap", () => {
   test("the invite past the cap is 429 and logging one out frees a slot", async () => {
     const tokens: string[] = [];
     try {
-      // One distinct client per invite keeps the per-client window out of this test.
-      const room = MAX_ACTIVE_INVITES - getInviteCount();
-      for (let i = 0; i < room; i++) {
-        const res = await post("/api/auth/invite", { client: `198.51.100.${i}` });
-        expect(res.status).toBe(200);
-        tokens.push(res.json!.sessionToken);
-      }
-      expect(getInviteCount()).toBe(MAX_ACTIVE_INVITES);
+      // Filled below the route, so the per-client window stays out of this test.
+      while (getInviteCount() < MAX_ACTIVE_INVITES) tokens.push(createInviteWorkspace().rawSessionToken);
 
-      const refused = await post("/api/auth/invite", { client: "203.0.113.1" });
+      const refused = await post("/api/auth/invite");
       expect(refused.status).toBe(429);
       expect(refused.retryAfter).toBe("60");
       expect(refused.json!.error).toContain("Invite capacity reached");
       expect(getInviteCount()).toBe(MAX_ACTIVE_INVITES);
 
       await post("/api/auth/logout", { session: tokens.pop()! });
-      const freed = await post("/api/auth/invite", { client: "203.0.113.2" });
+      const freed = await post("/api/auth/invite");
       expect(freed.status).toBe(200);
       tokens.push(freed.json!.sessionToken);
     } finally {
@@ -144,74 +180,111 @@ describe("Global invite cap", () => {
   });
 });
 
-describe("Per-email login backoff", () => {
-  test("five failures lock even the right password until the window passes; success resets", async () => {
-    // A new client per request keeps the per-client window out of this test.
-    let n = 0;
-    const client = () => `192.0.2.${++n}`;
-    const email = `backoff-${crypto.randomUUID()}@aeion.test`;
-    const password = "strong-passphrase-2026!";
-    const reg = await post("/api/auth/register", { body: { email, password, displayName: "backoff" }, client: client() });
-    expect(reg.status).toBe(200);
-
+describe("Login backoff per client and email", () => {
+  test("over HTTP: five failures lock even the right password until the window passes; success resets", async () => {
+    const { email, password } = await registerViaApi("backoff");
     for (let i = 0; i < 5; i++) {
-      const bad = await post("/api/auth/login", { body: { email, password: "wrong-passphrase-1" }, client: client() });
+      const bad = await post("/api/auth/login", { body: { email, password: "wrong-passphrase-1" } });
       expect(bad.status).toBe(401);
     }
     // Locked before the password is checked: even the right one is refused.
-    const locked = await post("/api/auth/login", { body: { email, password }, client: client() });
+    const locked = await post("/api/auth/login", { body: { email, password } });
     expect(locked.status).toBe(429);
     expect(locked.retryAfter).toBe("60");
 
-    const otherEmail = await post("/api/auth/login", {
-      body: { email: "someone-else@aeion.test", password: "wrong-passphrase-1" },
-      client: client(),
-    });
+    const otherEmail = await post("/api/auth/login", { body: { email: "someone-else@aeion.test", password: "wrong-passphrase-1" } });
     expect(otherEmail.status).toBe(401);
 
     nowMs += 60_000;
-    const ok = await post("/api/auth/login", { body: { email, password }, client: client() });
-    expect(ok.status).toBe(200);
-
+    expect((await post("/api/auth/login", { body: { email, password } })).status).toBe(200);
     // After a success, four failures do not lock: the count started again.
     for (let i = 0; i < 4; i++) {
-      const bad = await post("/api/auth/login", { body: { email, password: "wrong-passphrase-1" }, client: client() });
-      expect(bad.status).toBe(401);
+      expect((await post("/api/auth/login", { body: { email, password: "wrong-passphrase-1" } })).status).toBe(401);
     }
-    const stillOpen = await post("/api/auth/login", { body: { email, password }, client: client() });
-    expect(stillOpen.status).toBe(200);
+    expect((await post("/api/auth/login", { body: { email, password } })).status).toBe(200);
+  });
+
+  test("one client's failures lock that client only; another signs in with the right password", async () => {
+    const { email, password } = await registerViaApi("scoped");
+    for (let i = 0; i < 5; i++) expect(await loginStatus(email, "wrong-passphrase-1", "client-a")).toBe(401);
+    expect(await loginStatus(email, password, "client-a")).toBe(429);
+    expect(await loginStatus(email, password, "client-b")).toBe(200);
+  });
+
+  test("ten concurrent wrong passwords from one client: at most five are checked, and the lock is not extended", async () => {
+    const { email, password } = await registerViaApi("burst");
+    const statuses = await Promise.all(
+      Array.from({ length: 10 }, () => loginStatus(email, "wrong-passphrase-1", "client-c")),
+    );
+    const unauthorized = statuses.filter((s) => s === 401).length;
+    expect(unauthorized).toBeLessThanOrEqual(5);
+    expect(statuses.filter((s) => s === 429).length).toBe(10 - unauthorized);
+    // The lock is the first one: 60 s left, and open again once they pass.
+    let retryAfterSeconds = 0;
+    try {
+      await loginUser({ email, password }, "client-c");
+    } catch (err) {
+      expect(err).toBeInstanceOf(TooManyRequestsError);
+      retryAfterSeconds = (err as TooManyRequestsError).retryAfterSeconds;
+    }
+    expect(retryAfterSeconds).toBe(60);
+    nowMs += 60_000;
+    expect(await loginStatus(email, password, "client-c")).toBe(200);
   });
 
   test("the lock doubles up to 15 minutes, for unknown emails too, and ignores case and spaces", () => {
     const backoff = new LoginBackoff();
     const email = "nobody@aeion.test";
-    for (let i = 0; i < 5; i++) backoff.recordFailure(email);
-    const retryAfter = () => {
+    const fail = () => backoff.finish(backoff.begin("client", email), "failure");
+    // A probe reserves and releases without counting.
+    const retryAfter = (client = "client") => {
       try {
-        backoff.check(` ${email.toUpperCase()} `);
+        backoff.finish(backoff.begin(client, ` ${email.toUpperCase()} `), "error");
         return 0;
       } catch (err) {
         return (err as TooManyRequestsError).retryAfterSeconds;
       }
     };
+    for (let i = 0; i < 5; i++) fail();
     expect(retryAfter()).toBe(60);
+    expect(retryAfter("other-client")).toBe(0);
     // Each failure right after a lock ends doubles the next lock.
     let lockSeconds = 60;
     for (const seconds of [120, 240, 480, 900, 900]) {
       nowMs += lockSeconds * 1000;
       expect(retryAfter()).toBe(0);
-      backoff.recordFailure(email);
+      fail();
       expect(retryAfter()).toBe(seconds);
       lockSeconds = seconds;
     }
-    backoff.recordSuccess(email);
+    nowMs += lockSeconds * 1000;
+    backoff.finish(backoff.begin("client", email), "success");
     expect(retryAfter()).toBe(0);
+    expect(backoff.size()).toBe(0);
 
     // A record idle for 15 minutes past its lock is forgotten: one failure no longer locks.
-    for (let i = 0; i < 5; i++) backoff.recordFailure(email);
+    for (let i = 0; i < 5; i++) fail();
     nowMs += 60_000 + 15 * 60_000;
-    backoff.recordFailure(email);
+    fail();
     expect(retryAfter()).toBe(0);
+  });
+
+  test("attempts in flight count against those left; errors release without counting", () => {
+    const backoff = new LoginBackoff();
+    const held = Array.from({ length: 5 }, () => backoff.begin("client", "a@aeion.test"));
+    expect(() => backoff.begin("client", "a@aeion.test")).toThrow(TooManyRequestsError);
+    for (const attempt of held) backoff.finish(attempt, "error");
+    // Settling twice changes nothing.
+    backoff.finish(held[0]!, "failure");
+    expect(backoff.size()).toBe(0);
+
+    // After a lock expires only one attempt may run at a time.
+    for (let i = 0; i < 5; i++) backoff.finish(backoff.begin("client", "a@aeion.test"), "failure");
+    nowMs += 60_000;
+    const one = backoff.begin("client", "a@aeion.test");
+    expect(() => backoff.begin("client", "a@aeion.test")).toThrow(TooManyRequestsError);
+    backoff.finish(one, "error");
+    expect(() => backoff.finish(backoff.begin("client", "a@aeion.test"), "error")).not.toThrow();
   });
 });
 
@@ -256,7 +329,65 @@ describe("Password hashing concurrency gate", () => {
 });
 
 describe("Invite snapshot RAM budget", () => {
-  test("refuses past the budget; replacement and teardown release the bytes", () => {
+  const garbage = new TextEncoder().encode("not an archive");
+
+  test("two reservations fill the budget and a third import is refused before any helper runs", async () => {
+    const reservedBase = inviteImportBytesReservedNow();
+    const first = reserveInviteImport();
+    const second = reserveInviteImport();
+    try {
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase + 2 * MAX_IMPORT_KEPT_BYTES);
+      expect(() => reserveInviteImport()).toThrow(TooManyRequestsError);
+      // A 429 here means the refusal came first: a helper run would fail on these inputs in another way.
+      await expect(
+        ingestUploadedArchive({
+          projectId: "proj_reserve_full",
+          sessionMode: "invite",
+          ownerSessionId: "inv_sess_reserve_full",
+          filename: "full.zip",
+          archiveBytes: garbage,
+        }),
+      ).rejects.toBeInstanceOf(TooManyRequestsError);
+      await expect(
+        ingestGithubSource({
+          projectId: "proj_reserve_full",
+          sessionMode: "invite",
+          ownerSessionId: "inv_sess_reserve_full",
+          sourceKind: "github_public",
+          repoUrl: "https://github.com/example/example",
+        }),
+      ).rejects.toBeInstanceOf(TooManyRequestsError);
+    } finally {
+      releaseInviteImport(first);
+      releaseInviteImport(second);
+    }
+    // Releasing twice changes nothing.
+    releaseInviteImport(first);
+    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+  });
+
+  test("a failing import releases its reservation", async () => {
+    const reservedBase = inviteImportBytesReservedNow();
+    const usedBase = inviteSnapshotBytes();
+    let failure: unknown = null;
+    try {
+      await ingestUploadedArchive({
+        projectId: "proj_reserve_fail",
+        sessionMode: "invite",
+        ownerSessionId: "inv_sess_reserve_missing",
+        filename: "broken.zip",
+        archiveBytes: garbage,
+      });
+    } catch (err) {
+      failure = err;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(TooManyRequestsError);
+    expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+    expect(inviteSnapshotBytes()).toBe(usedBase);
+  }, 60_000);
+
+  test("a kept import turns its reservation into its real bytes; replacement and teardown release them", () => {
     const owner = `inv_sess_budget_${crypto.randomUUID()}`;
     const entry = (text: string) => ({
       sessionMode: "invite" as const,
@@ -264,30 +395,27 @@ describe("Invite snapshot RAM budget", () => {
       files: { "a.txt": text },
       summary: {} as OpenShellScanSummary,
     });
-    // Other test files may hold snapshots in this process: the budget sits on top of them.
-    const base = inviteSnapshotBytes();
-    const budget = base + 250;
+    // Other test files may hold snapshots in this process: measure from where they leave off.
+    const usedBase = inviteSnapshotBytes();
+    const reservedBase = inviteImportBytesReservedNow();
     try {
-      // Path bytes count too: "a.txt" is 5 bytes, so each entry below is 100.
-      keepInviteSnapshot("proj_budget_a", entry("x".repeat(95)), budget);
-      keepInviteSnapshot("proj_budget_b", entry("x".repeat(95)), budget);
-      expect(inviteSnapshotBytes()).toBe(base + 200);
+      const first = reserveInviteImport();
+      // Path bytes count too: "a.txt" is 5 bytes, so this entry is 100.
+      keepInviteSnapshot("proj_budget_a", entry("x".repeat(95)), first);
+      expect(first.open).toBe(false);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+      expect(inviteSnapshotBytes()).toBe(usedBase + 100);
 
-      expect(() => keepInviteSnapshot("proj_budget_c", entry("x".repeat(95)), budget)).toThrow(TooManyRequestsError);
-      expect(listSandboxFiles("proj_budget_c")).toEqual([]);
-      expect(inviteSnapshotBytes()).toBe(base + 200);
-
-      // A replacement counts only what it adds over the entry it replaces; UTF-8 bytes, not characters.
-      keepInviteSnapshot("proj_budget_a", entry("é".repeat(72) + "x"), budget);
-      expect(inviteSnapshotBytes()).toBe(base + 250);
-      expect(() => keepInviteSnapshot("proj_budget_a", entry("x".repeat(200)), budget)).toThrow(TooManyRequestsError);
-      expect(inviteSnapshotBytes()).toBe(base + 250);
-      expect(() => assertInviteSnapshotRoom(budget)).toThrow(TooManyRequestsError);
+      // A replacement counts only its own bytes; UTF-8 bytes, not characters.
+      const second = reserveInviteImport();
+      keepInviteSnapshot("proj_budget_a", entry("é".repeat(72) + "x"), second);
+      expect(inviteSnapshotBytes()).toBe(usedBase + 150);
+      expect(inviteImportBytesReservedNow()).toBe(reservedBase);
+      expect(listSandboxFiles("proj_budget_a")).toEqual(["a.txt"]);
     } finally {
       clearInviteSandboxes(owner);
     }
-    expect(inviteSnapshotBytes()).toBe(base);
+    expect(inviteSnapshotBytes()).toBe(usedBase);
     expect(listSandboxFiles("proj_budget_a")).toEqual([]);
-    expect(() => assertInviteSnapshotRoom(budget)).not.toThrow();
   });
 });

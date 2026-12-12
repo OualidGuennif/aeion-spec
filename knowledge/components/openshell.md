@@ -63,10 +63,13 @@ files in RAM only; registered projects get read-only (`0444`) files under
 - Logging out of an invite session or its expiry clears that session's snapshots, and an import that
   finishes after its invite session ended is refused instead of kept in RAM with no owner.
 - A quarantine or sandbox helper that runs past 180 s is killed and the import fails.
-- All invite snapshots together hold at most 512 MiB (UTF-8 bytes of kept paths and contents). An
-  invite import is refused with 429 before the helper starts when the budget is spent, and after it
-  when keeping the result (net of the project's replaced snapshot) would exceed it; nothing is kept.
-  Replacement, logout and expiry release the bytes.
+- All invite snapshots together stay within a 512 MiB budget (UTF-8 bytes of kept paths and
+  contents). Before its helper starts, an invite import reserves the most one quarantine can keep
+  (250 MiB, the expanded-size ceiling); it is refused with 429 when kept snapshots, other reservations
+  and its own would pass the budget, so at most two invite imports run at once. An upload reserves
+  before its body is read. The reservation is released however the import ends; a kept result turns
+  it into its real bytes in one step, so keeping never fails on the budget. Replacement, logout and
+  expiry release the kept bytes.
 
 ## Determinism
 

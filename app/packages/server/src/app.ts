@@ -60,6 +60,8 @@ import {
   probeOpenShellRuntime,
   readBoundedUploadBytes,
   readSandboxSlice,
+  releaseInviteImport,
+  reserveInviteImport,
 } from "./openshell/service.ts";
 import { discoverOpenCodeGoModels } from "./relay/context-relay.ts";
 import { MissingVaultCredentialError } from "./relay/flue-runner.ts";
@@ -321,8 +323,9 @@ export const app = new Elysia({ name: "aeion-spec-api" })
   .post(
     "/api/auth/login",
     async ({ body, request, server, set }) => {
-      clientLimits.login.hit(clientKeyFor(request.headers, server?.requestIP(request)?.address));
-      const res = await loginUser(body);
+      const clientKey = clientKeyFor(request.headers, server?.requestIP(request)?.address);
+      clientLimits.login.hit(clientKey);
+      const res = await loginUser(body, clientKey);
       set.headers["set-cookie"] = buildSessionCookieHeader(
         res.rawToken,
         7 * 24 * 60 * 60,
@@ -484,23 +487,30 @@ export const app = new Elysia({ name: "aeion-spec-api" })
       set.status = 413;
       return { error: "Upload exceeds strict 100 MiB archive limit." };
     }
-    const form = await request.formData();
-    const file = form.get("archive");
-    if (!(file instanceof Blob)) {
-      set.status = 400;
-      return { error: "Missing 'archive' (.zip or .tar.gz) multipart field." };
+    // An invite import reserves its worst-case RAM before the body is read; refused when the budget is full.
+    const reservation = ctx.user.mode === "invite" ? reserveInviteImport() : null;
+    try {
+      const form = await request.formData();
+      const file = form.get("archive");
+      if (!(file instanceof Blob)) {
+        set.status = 400;
+        return { error: "Missing 'archive' (.zip or .tar.gz) multipart field." };
+      }
+      const bytes = await readBoundedUploadBytes(file);
+      const filename = file instanceof File ? file.name : "source.zip";
+      const summary = await ingestUploadedArchive({
+        projectId: project.id,
+        sessionMode: ctx.user.mode,
+        ownerSessionId: ctx.session.id,
+        filename,
+        archiveBytes: bytes,
+        reservation,
+      });
+      StoreRepository.updateProjectOpenShell(ctx.db, project.id, summary);
+      return { summary };
+    } finally {
+      releaseInviteImport(reservation);
     }
-    const bytes = await readBoundedUploadBytes(file);
-    const filename = file instanceof File ? file.name : "source.zip";
-    const summary = await ingestUploadedArchive({
-      projectId: project.id,
-      sessionMode: ctx.user.mode,
-      ownerSessionId: ctx.session.id,
-      filename,
-      archiveBytes: bytes,
-    });
-    StoreRepository.updateProjectOpenShell(ctx.db, project.id, summary);
-    return { summary };
   })
   .get("/api/projects/:projectId/source/files", ({ request, params, set }) => {
     const ctx = requireAuthContext(request.headers);

@@ -1,6 +1,6 @@
 // Spec: knowledge/components/aeion-engine.md
-// Bounds on the endpoints a caller reaches before signing in: per-client request windows, a per-email
-// login backoff and one concurrency gate for password hashing. State is in-process memory only, and
+// Bounds on the endpoints a caller reaches before signing in: per-client request windows, a login
+// backoff per client and email, and one concurrency gate for password hashing. State is in-process memory only, and
 // every map is capped so that a stream of new keys cannot grow it. Imports nothing from the store, so
 // the repository and the OpenShell service can raise the same 429 error.
 
@@ -22,6 +22,17 @@ export class TooManyRequestsError extends Error {
 
 // Tests replace the clock to cross windows without waiting.
 let clock: () => number = Date.now;
+
+/** Reads AEION_TRUSTED_PROXY_HOPS: a non-negative integer, and anything else is 0 (trust no header). */
+export function readTrustedProxyHops(raw: string | undefined): number {
+  const text = raw?.trim() ?? "";
+  if (!/^\d+$/.test(text)) return 0;
+  const hops = Number(text);
+  return Number.isSafeInteger(hops) ? hops : 0;
+}
+
+// Reverse proxies in front of Next that append to X-Forwarded-For; Next itself never appends.
+let trustedProxyHops = readTrustedProxyHops(process.env.AEION_TRUSTED_PROXY_HOPS);
 
 function secondsUntil(untilMs: number, nowMs: number): number {
   return Math.max(1, Math.ceil((untilMs - nowMs) / 1000));
@@ -84,9 +95,18 @@ export class FixedWindowLimiter {
 
 interface FailureRecord {
   failures: number;
+  inFlight: number;
   lockedUntilMs: number;
   lastFailureMs: number;
 }
+
+/** One reserved login attempt; `LoginBackoff.finish` settles it exactly once. */
+export interface LoginAttempt {
+  key: string;
+  settled: boolean;
+}
+
+export type LoginOutcome = "success" | "failure" | "error";
 
 // A record outlives its lock by the longest lock, so a guesser who waits out each lock still climbs the doubling.
 function isStale(record: FailureRecord, nowMs: number): boolean {
@@ -94,9 +114,10 @@ function isStale(record: FailureRecord, nowMs: number): boolean {
 }
 
 /**
- * Consecutive failed logins per submitted email, whether or not an account exists.
- * After five, the email is locked for 1 min, doubling with each further failure up to 15 min;
- * `check` throws a 429 while locked and runs before any hashing; a success clears the record.
+ * Consecutive failed logins per client key and submitted email, whether or not an account exists.
+ * `begin` reserves an attempt before any hashing and throws a 429 while locked, or while the attempts
+ * in flight already use up those left before the next lock (5 - failures, then 1 per expired lock).
+ * After five failures the pair is locked for 1 min, doubling up to 15 min; a success clears the record.
  */
 export class LoginBackoff {
   private readonly records = new Map<string, FailureRecord>();
@@ -106,34 +127,57 @@ export class LoginBackoff {
     this.maxKeys = maxKeys;
   }
 
-  check(email: string): void {
+  begin(clientKey: string, email: string): LoginAttempt {
     const now = clock();
-    const record = this.records.get(emailKey(email));
+    const key = `${clientKey}\n${emailKey(email)}`;
+    let record = this.records.get(key);
+    // A stale record with nothing in flight starts a fresh count, as if the pair had never failed.
+    if (record && record.inFlight === 0 && isStale(record, now)) {
+      this.records.delete(key);
+      record = undefined;
+    }
     if (record && record.lockedUntilMs > now) {
       throw new TooManyRequestsError("Too many failed sign-in attempts; retry later.", secondsUntil(record.lockedUntilMs, now));
     }
+    if (!record) {
+      record = { failures: 0, inFlight: 0, lockedUntilMs: 0, lastFailureMs: now };
+      insertBounded(this.records, key, record, (r) => r.inFlight === 0 && isStale(r, now), this.maxKeys);
+    }
+    // Attempts already running count against those left, so a burst cannot outrun the lock.
+    const allowed = record.failures < LOCK_AFTER_FAILURES ? LOCK_AFTER_FAILURES - record.failures : 1;
+    if (record.inFlight >= allowed) {
+      throw new TooManyRequestsError("Sign-in attempts already in progress; retry shortly.", 1);
+    }
+    record.inFlight += 1;
+    return { key, settled: false };
   }
 
-  recordFailure(email: string): void {
+  finish(attempt: LoginAttempt, outcome: LoginOutcome): void {
+    if (attempt.settled) return;
+    attempt.settled = true;
+    const record = this.records.get(attempt.key);
+    // An evicted record has nothing left to release.
+    if (!record) return;
+    record.inFlight = Math.max(0, record.inFlight - 1);
+    if (outcome === "success") {
+      if (record.inFlight === 0) this.records.delete(attempt.key);
+      else Object.assign(record, { failures: 0, lockedUntilMs: 0 });
+      return;
+    }
+    // Only a wrong password counts; a busy gate or a hashing error just releases the slot.
+    if (outcome === "error") {
+      if (record.failures === 0 && record.inFlight === 0) this.records.delete(attempt.key);
+      return;
+    }
     const now = clock();
-    const key = emailKey(email);
-    const prior = this.records.get(key);
-    // A stale record starts a fresh count, as if the email had never failed.
-    const record = prior && !isStale(prior, now) ? prior : { failures: 0, lockedUntilMs: 0, lastFailureMs: now };
+    // A failure landing while a lock is active never extends it.
+    if (record.lockedUntilMs > now) return;
     record.failures += 1;
     record.lastFailureMs = now;
     if (record.failures >= LOCK_AFTER_FAILURES) {
       const lockMs = Math.min(FIRST_LOCK_MS * 2 ** (record.failures - LOCK_AFTER_FAILURES), MAX_LOCK_MS);
       record.lockedUntilMs = now + lockMs;
     }
-    if (record !== prior) {
-      this.records.delete(key);
-      insertBounded(this.records, key, record, (r) => isStale(r, now), this.maxKeys);
-    }
-  }
-
-  recordSuccess(email: string): void {
-    this.records.delete(emailKey(email));
   }
 
   size(): number {
@@ -189,14 +233,24 @@ export class ConcurrencyGate {
   }
 }
 
+function isLoopback(address: string): boolean {
+  const lower = address.toLowerCase();
+  return lower === "::1" || lower.startsWith("127.") || lower.startsWith("::ffff:127.");
+}
+
 /**
- * The key a pre-auth request is counted under: the rightmost `x-forwarded-for` entry (the one the
- * nearest proxy wrote), else the socket peer, else "unknown".
+ * The key a pre-auth request is counted under: the socket peer, or "unknown" without one.
+ * Only when AEION_TRUSTED_PROXY_HOPS > 0 and the peer is loopback (the local Next) is the
+ * X-Forwarded-For entry written by the outermost trusted proxy used instead, if the header has it.
  */
 export function clientKeyFor(headers: Headers, peerAddress: string | undefined): string {
   // Best-effort first line only: the invite cap, snapshot budget and hashing gate never depend on client identity.
-  const forwarded = headers.get("x-forwarded-for")?.split(",").at(-1)?.trim();
-  return (forwarded || peerAddress || "unknown").slice(0, MAX_KEY_LENGTH);
+  const peerKey = (peerAddress || "unknown").slice(0, MAX_KEY_LENGTH);
+  if (trustedProxyHops === 0 || !peerAddress || !isLoopback(peerAddress)) return peerKey;
+  const entries = (headers.get("x-forwarded-for") ?? "").split(",");
+  if (entries.length < trustedProxyHops) return peerKey;
+  const forwarded = entries[entries.length - trustedProxyHops]?.trim();
+  return (forwarded || peerKey).slice(0, MAX_KEY_LENGTH);
 }
 
 export const clientLimits = {
@@ -210,9 +264,12 @@ export const loginBackoff = new LoginBackoff();
 // Argon2id at 64 MiB per call: four at once bounds the memory hashing can take.
 export const passwordHashGate = new ConcurrencyGate(4, 32);
 
-/** Clears every window and backoff record and sets the clock; test files share one process. */
-export function resetAuthLimitsForTests(nextClock: () => number = Date.now): void {
-  clock = nextClock;
+/** Clears every window and backoff record, then sets the clock and proxy hops; test files share one process. */
+export function resetAuthLimitsForTests(
+  options: { clock?: () => number; trustedProxyHops?: number } = {},
+): void {
+  clock = options.clock ?? Date.now;
+  trustedProxyHops = options.trustedProxyHops ?? readTrustedProxyHops(process.env.AEION_TRUSTED_PROXY_HOPS);
   clientLimits.login.clear();
   clientLimits.register.clear();
   clientLimits.invite.clear();

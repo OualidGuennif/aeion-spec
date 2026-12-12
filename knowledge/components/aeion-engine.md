@@ -52,7 +52,7 @@ specifications via `/api/v1/builder/*` for builder agents (`aeion-observability`
 ## Data sources
 
 Runtime configuration from environment (`AEION_DATA`, `AEION_HOST`, `AEION_PORT`, `AEION_LLM`,
-`AEION_PERSISTENT_DB`, `AEION_RELAY_PORT`, `AEION_BRIDGE_PORT`) and quarantined project snapshots from
+`AEION_PERSISTENT_DB`, `AEION_RELAY_PORT`, `AEION_BRIDGE_PORT`, `AEION_TRUSTED_PROXY_HOPS`) and quarantined project snapshots from
 `app/openshell/quarantine.py`.
 
 ## Inputs
@@ -70,13 +70,20 @@ HMAC-SHA256 release digests, and 8-section Observability feature manifests (`<= 
 
 - Auth uses Argon2id hashes (`Bun.password`) and CSRF-guarded HttpOnly cookies; Invite Mode wipes all
   in-memory projects, vault secrets, and interviews cleanly on logout or TTL expiry.
-- The pre-auth endpoints are bounded. Per client (best effort, keyed by the rightmost `X-Forwarded-For`
-  entry, else the socket peer): login 10/min, register 5 per 15 min, invite 5 per 10 min. At most 50
-  invite workspaces live at once. Every Argon2id hash or verify runs through one gate (4 at once, 32
-  queued). After 5 consecutive failed logins for a submitted email, known or not, that email is locked
-  for 1 min, doubling up to 15 min, checked before any hashing; a success resets it. Each refusal is a
-  429 with `Retry-After`, and every limiter map holds at most 10,000 keys. The hard bounds (invite cap,
-  hashing gate, snapshot budget) do not depend on client identity.
+- The pre-auth endpoints are bounded. Per client key (best effort): login 10/min, register 5 per
+  15 min, invite 5 per 10 min. At most 50 invite workspaces live at once. Every Argon2id hash or verify
+  runs through one gate (4 at once, 32 queued). Login attempts are reserved per client key and submitted
+  email, known or not, before any hashing: after 5 consecutive failures that pair is locked for 1 min,
+  doubling up to 15 min; attempts in flight count against those left, only a wrong password counts, a
+  lock is never extended while active, and a success clears the record. Each refusal is a 429 with
+  `Retry-After`, and every limiter map holds at most 10,000 keys. The hard bounds (invite cap, hashing
+  gate, snapshot budget) do not depend on client identity.
+- The client key is the socket peer. `AEION_TRUSTED_PROXY_HOPS` (a non-negative integer, default 0;
+  anything invalid is 0) counts the reverse proxies in front of Next that append to `X-Forwarded-For`;
+  Next itself never appends. Only when it is above 0 and the peer is loopback is the entry at
+  `length - hops` (written by the outermost trusted proxy) used instead; a shorter header falls back to
+  the peer. With the default 0, every request through the local Next shares one bucket per endpoint
+  (fail closed); a deployment behind one reverse proxy sets `AEION_TRUSTED_PROXY_HOPS=1`.
 - Vault secrets are wrapped with per-user DEKs via AES-256-GCM + HKDF-SHA256 + AAD binding (`userId`,
   `keyId`, `purpose`, `provider`) and buffer zeroization; a GCM tag must be the full 16 bytes.
 - Every sealed release compiles cumulatively across prior sealed releases while allowing active Kanban
@@ -112,7 +119,7 @@ compilation and accurate G14 incremental release diffs across sealed versions.
 
 ## Acceptance checks
 
-- [ ] `(cd app && bun test packages/server/test)` passes (37 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
+- [ ] `(cd app && bun test packages/server/test)` passes (44 tests, including `review-fixes.test.ts` and `rate-limits.test.ts`).
 - [ ] `.venv/bin/python -m unittest discover -s app/tests -v` passes Python quarantine & Axiom03 checks.
 
 ## Out of scope

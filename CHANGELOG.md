@@ -6,9 +6,11 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
-- Bounded the pre-auth endpoints with per-client rate limits (`429` + `Retry-After`), a per-email login
-  backoff, a 50-workspace invite cap, a 512 MiB invite snapshot budget and a concurrency limit on
-  password hashing (`app/packages/server/src/auth/limits.ts`).
+- Bounded the pre-auth endpoints with per-client rate limits (`429` + `Retry-After`), a login backoff
+  per client and email, a 50-workspace invite cap, a 512 MiB invite snapshot budget with per-import
+  memory reservations and a concurrency limit on password hashing
+  (`app/packages/server/src/auth/limits.ts`); forwarded addresses count only behind
+  `AEION_TRUSTED_PROXY_HOPS` configured proxies.
 
 ## [0.2.4] - 2026-11-18
 
