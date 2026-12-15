@@ -1,17 +1,21 @@
 # Spec: knowledge/components/framework-mode.md
 """The owner's per-clone settings, read the same way by every hook and tool.
 
-.aeion/settings.json (ignored local state, with or without git) holds two keys:
+.aeion/settings.json (ignored local state, with or without git) holds three keys:
   doc_gate   "enforce" (the default), "warn" or "off": what the doc gate does before an edit
   framework  the aeion-framework API address; its presence is what turns framework mode on
-AEION_FRAMEWORK_URL overrides the address for one process tree (CI, a container, a sandbox), and
-AEION_FRAMEWORK_TOKEN, never stored, is sent to a gateway in front of the service.
-A file that cannot be read fails closed: the gate enforces and framework mode is off."""
+  profile    "human" (the default) or "factory": selects the skill set and headless sign-off
+AEION_FRAMEWORK_URL overrides the address and AEION_PROFILE overrides the profile for one process
+tree (CI, a container, a sandbox, Orca); AEION_FRAMEWORK_TOKEN, never stored, is sent to a gateway.
+A file that cannot be read fails closed: the gate enforces, framework mode is off, profile is human."""
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -24,7 +28,19 @@ from project_files import git_active, project_files
 
 SETTINGS = ".aeion/settings.json"
 HEALTH_CACHE = ".aeion/framework-health.json"
+# One factory sign-off receipt per session, so one session's result never stands for another's.
+SIGN_OFF_REPORTS = ".aeion/sign-off"
+# A branch is signed off against where it left develop, or main without one: the first of these that exists.
+SIGN_OFF_BASES = ("origin/develop", "develop", "origin/main", "main")
+# A session id safe to name a file with; any other id gets no per-session file.
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+# The key tools/agents/hook.py falls back to for a Devin, Droid or Antigravity session with neither a native id nor
+# a session nonce: one per clone, shared by every such session, so it can name no receipt of its own.
+UNBOUND_SESSION = re.compile(r"(devin|droid|antigravity)-local-[0-9a-f]{16}")
 GATES = ("enforce", "warn", "off")
+PROFILES = ("human", "factory")
+HUMAN_ONLY_SKILLS = ("adopt", "pr-taste", "retro", "tech-watch", "template-update")
+FACTORY_ONLY_SKILLS = ("factory-run", "goldfish-spec")
 # The aeion-framework releases this template is written against: from 1.1 up to, not including, 2.0.
 # The tech-watch moves both values once a newer release is read and tested.
 SUPPORTED = ((1, 1), (2, 0))
@@ -49,6 +65,223 @@ def req_ids(text):
             ids.append(found.group(1))
             position = found.end()
     return list(dict.fromkeys(ids))
+
+
+def unbound_session(session):
+    """Whether session is the per-clone key shared by sessions without a native id or nonce (tools/agents/hook.py)."""
+    return isinstance(session, str) and UNBOUND_SESSION.fullmatch(session) is not None
+
+
+def sign_off_report(session):
+    """The factory sign-off receipt of this session, relative to the root, or None for an unusable session id or
+    an unbound one, which another session of the clone shares."""
+    if not isinstance(session, str) or not SESSION_ID.fullmatch(session) or unbound_session(session):
+        return None
+    return f"{SIGN_OFF_REPORTS}/{session}.json"
+
+
+def git_head(root):
+    """The commit HEAD names, or None when git cannot say (no repository, no commit yet)."""
+    try:
+        done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=root, capture_output=True,
+                              text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode:
+        return None
+    return done.stdout.strip() or None
+
+
+def work_state(root):
+    """A digest of the working tree relative to HEAD, or None when git cannot say: tracked working-tree
+    and staged changes (git diff [HEAD / --cached HEAD] --binary, with file mode enforced on POSIX)
+    and every untracked, non-ignored entry by lstat kind (symlink target, regular/executable file bytes,
+    or nested dir), sorted.
+    The ignored .aeion/ state is left out, so writing a receipt never changes the state it records.
+    Read-only: git diff refreshes the index it reads, so it reads a copy outside .git."""
+    root = Path(root)
+    scope = ["--", ".", ":(exclude).aeion"]
+    diff_base = ["git", *(["-c", "core.fileMode=true"] if os.name == "posix" else []), "diff"]
+    diff_flags = ["--binary", "--no-color", "--no-ext-diff", "--no-textconv"]
+    try:
+        where = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-path", "index"], cwd=root,
+                               capture_output=True, text=True, timeout=30)
+        if where.returncode:
+            return None
+        with tempfile.TemporaryDirectory(prefix="aeion-state-") as scratch:
+            index = Path(scratch) / "index"
+            try:
+                # copy2 keeps the index mtime, which git's racy-entry check compares with each file's.
+                shutil.copy2(where.stdout.strip(), index)
+            except FileNotFoundError:
+                # No index yet: git reads an empty one, as it would in place.
+                pass
+            env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+            diff = subprocess.run([*diff_base, "HEAD", *diff_flags, *scope], cwd=root, env=env,
+                                  capture_output=True, timeout=60)
+            staged = subprocess.run([*diff_base, "--cached", "HEAD", *diff_flags, *scope], cwd=root, env=env,
+                                    capture_output=True, timeout=60)
+            others = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z", *scope], cwd=root,
+                                    env=env, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if diff.returncode or staged.returncode or others.returncode:
+        return None
+    digest = hashlib.sha256(b"tracked\0" + diff.stdout + b"\0staged\0" + staged.stdout)
+    for name in sorted(set(others.stdout.split(b"\0")) - {b""}):
+        path = root / os.fsdecode(name)
+        content = hashlib.sha256()
+        try:
+            st = os.lstat(path)
+            # A link is its target, a nested repository (listed as "dir/") its kind, a regular file its
+            # executable bit and bytes; symlinks are never followed, and special files fail closed.
+            if stat.S_ISLNK(st.st_mode):
+                kind = b"symlink"
+                content.update(os.fsencode(os.readlink(path)))
+            elif name.endswith(b"/") or stat.S_ISDIR(st.st_mode):
+                kind = b"dir"
+            elif stat.S_ISREG(st.st_mode):
+                kind = b"exec" if (st.st_mode & 0o111) else b"file"
+                with open(path, "rb") as stream:
+                    while chunk := stream.read(1_048_576):
+                        content.update(chunk)
+            else:
+                return None
+        except OSError:
+            # A file that cannot be read cannot be vouched for.
+            return None
+        digest.update(b"untracked\0" + kind + b"\0" + name + b"\0" + content.digest())
+    return digest.hexdigest()
+
+
+def edited_log(session):
+    """Where the edit hooks (after-edit.py, tools/agents/hook.py) record this session's edited files, one per line."""
+    return Path(tempfile.gettempdir()) / f"claude-edited-{session}"
+
+
+def sign_off_run(session):
+    """This session's run marker: the id of its latest factory sign-off run, beside the edited-files log and
+    outside .aeion/sign-off/, so a failure that keeps an older receipt in place cannot also keep the marker.
+    Its own prefix, so no session's seen log (claude-sign-off-<session>) shares its path."""
+    return Path(tempfile.gettempdir()) / f"claude-signoff-run-{session}"
+
+
+def edited_files(session):
+    """The paths this session edited: an empty set without a log, None when the log cannot be read."""
+    path = edited_log(session)
+    try:
+        return set(path.read_text().splitlines()) if path.exists() else set()
+    except (OSError, ValueError):
+        return None
+
+
+def sign_off_base(root, edited):
+    """The commit the human sign-off compares this session's edits against (resolve_base). "" only when nothing
+    was edited. None when the edits cannot be read, or when files were edited and git cannot name the base."""
+    if edited is None:
+        return None
+    if not edited:
+        return ""
+    return resolve_base(root)
+
+
+def resolve_base(root):
+    """Where HEAD left the first ref of SIGN_OFF_BASES that exists, or None when git cannot name it: no such ref,
+    or git merge-base fails or prints nothing (an orphan branch, a shallow clone without the common commit).
+    The factory sign-off always needs it. No base is "cannot say", never "nothing changed"."""
+    try:
+        for ref in SIGN_OFF_BASES:
+            found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=root, capture_output=True,
+                                   text=True, timeout=30)
+            if found.returncode == 0:
+                done = subprocess.run(["git", "merge-base", "HEAD", ref], cwd=root, capture_output=True, text=True,
+                                      timeout=30)
+                return (done.stdout.strip() or None) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def handover_state(root, session):
+    """Digest of this session's handover file, its checkpoint receipt, and whether it is behind,
+    so writing or staleness of the git-ignored handover or checkpoint invalidates a factory receipt."""
+    try:
+        import handovers
+    except ImportError:
+        return None
+    root = Path(root)
+    path = handovers.folder(root) / f"{session}.md"
+    checkpoint = handovers.receipt_path(root, session)
+    payload = {
+        "behind": handovers.behind(root, path),
+        "handover": handovers.digest(path),
+        "checkpoint": handovers.digest(checkpoint),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def sign_off_inputs(root, session):
+    """({head, state, edited, base, handover}, this session's edited files or None): everything a factory
+    sign-off verdict depends on, recorded by the Stop hook and recomputed by the reader. edited is a digest
+    of the sorted edited-files log. base is always resolved, edits or none: the factory sign-off examines every
+    file changed since it, by any tool, and that set is a function of base, head and state, so a receipt goes
+    stale whenever it moves. A value that cannot be computed is None, which never matches."""
+    edited = edited_files(session)
+    digest = None if edited is None else hashlib.sha256("\n".join(sorted(edited)).encode()).hexdigest()
+    inputs = {
+        "head": git_head(root),
+        "state": work_state(root),
+        "edited": digest,
+        "base": resolve_base(root),
+        "handover": handover_state(root, session),
+    }
+    return inputs, edited
+
+
+def _read_run_marker(session):
+    """Read this session's run marker without following symlinks; empty string when missing or unreadable."""
+    try:
+        fd = os.open(sign_off_run(session), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            return stream.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def sign_off_check(root, session):
+    """(0, receipt) when this session's factory receipt was written by its latest run and passed for every input
+    as it is now, else (1, reason): missing, other session, needs_fix, stale: not the latest check (the run
+    marker is missing, unreadable or names another run), stale: HEAD moved, stale: edited files changed,
+    stale: base moved, stale: tree changed or stale: handover changed; unbound session for the per-clone key
+    of a session without a native id or nonce, whatever file it names. session is a valid id."""
+    if unbound_session(session):
+        return 1, "unbound session"
+    path = Path(root) / sign_off_report(session)
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1, "missing"
+    if not isinstance(receipt, dict):
+        return 1, "missing"
+    if receipt.get("session") != session:
+        return 1, "other session"
+    if receipt.get("status") != "pass":
+        return 1, "needs_fix"
+    # A later run that could not replace this receipt still moved the marker: its verdict, not this one, counts.
+    run = _read_run_marker(session)
+    if not run or receipt.get("run") != run:
+        return 1, "stale: not the latest check"
+    # An input that cannot be computed, now or then, never matches.
+    current, _ = sign_off_inputs(root, session)
+    for key, reason in (("head", "stale: HEAD moved"), ("edited", "stale: edited files changed"),
+                        ("base", "stale: base moved"), ("state", "stale: tree changed"),
+                        ("handover", "stale: handover changed")):
+        if current[key] is None or receipt.get(key) != current[key]:
+            return 1, reason
+    # Re-check the run marker and receipt presence after computing inputs so a concurrent run cannot slip past.
+    if _read_run_marker(session) != run or not path.is_file():
+        return 1, "stale: not the latest check"
+    return 0, receipt
 
 
 def load(root):
@@ -86,6 +319,58 @@ def doc_gate(root):
     if mode not in GATES:
         return "enforce", f"{SETTINGS} doc_gate {mode!r} is not one of {', '.join(GATES)}: the gate enforces"
     return mode, None
+
+
+def profile(root):
+    """(mode, source "env" | "file" | None, problem or None): human unless set to factory."""
+    env = os.environ.get("AEION_PROFILE")
+    if env is not None and env.strip():
+        value = env.strip()
+        if value not in PROFILES:
+            return "human", "env", f"AEION_PROFILE {value!r} is not one of {', '.join(PROFILES)}: profile is human"
+        return value, "env", None
+    data, problem = load(root)
+    if problem:
+        return "human", "file", problem
+    mode = data.get("profile")
+    if mode is None:
+        return "human", None, None
+    if mode not in PROFILES:
+        return "human", "file", f"{SETTINGS} profile {mode!r} is not one of {', '.join(PROFILES)}: profile is human"
+    return mode, "file", None
+
+
+def skill_set(root, profile_name=None):
+    """Deterministic active and muted native skills for profile_name (human vs factory)."""
+    mode = profile_name if profile_name in PROFILES else profile(root)[0]
+    skills_dir = Path(root) / ".agents/skills"
+    discovered = sorted(
+        path.name for path in skills_dir.iterdir() if (path / "SKILL.md").is_file()
+    ) if skills_dir.is_dir() else []
+    pack = None
+    try:
+        import aeion_packs
+    except ImportError:
+        aeion_packs = None  # a clone from before packs keeps the built-in sets
+    if aeion_packs is not None:
+        # Fail closed on a corrupted pack, whatever the loader raises: fall back to the human profile's muted set.
+        try:
+            pack, problem = aeion_packs.resolve_profile_pack(root, mode)
+        except Exception as exc:  # noqa: BLE001 - any failure of the loader means the human profile
+            pack, problem = None, str(exc) or type(exc).__name__
+        if problem:
+            mode, pack = "human", None
+    if pack is not None:
+        muted_names = set(pack["skills"]["exclude"])
+    else:
+        muted_names = set(HUMAN_ONLY_SKILLS if mode == "factory" else FACTORY_ONLY_SKILLS)
+    active = [name for name in discovered if name not in muted_names]
+    muted = [name for name in discovered if name in muted_names]
+    result = {"profile": mode, "active": active, "muted": muted}
+    if pack is not None:
+        result["pack"] = pack["id"]
+        result["pack_sha256"] = pack["pack_sha256"]
+    return result
 
 
 def address_problem(url):

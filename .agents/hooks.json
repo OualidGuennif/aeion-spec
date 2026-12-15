@@ -1,5 +1,8 @@
 {
   "aeion-template": {
+    "SessionStart": [
+      {"command": "python3 \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)/tools/agents/hook.py\" antigravity SessionStart"}
+    ],
     "PreToolUse": [
       {
         "matcher": ".*",

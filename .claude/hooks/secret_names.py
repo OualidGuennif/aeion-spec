@@ -2,18 +2,23 @@
 """The one list of secret file names that the guards, checks and analyses never open."""
 import fnmatch
 import os
+import posixpath
 import re
 from pathlib import Path
 
 TEMPLATES = {".env.example", ".env.sample", ".env.template", ".env.dist", "env.example.local"}
 NAMES = {"auth.json", "credentials", "credentials.json", ".credentials.json", ".git-credentials", "env.local",
          ".netrc", ".npmrc", ".pypirc", ".pgpass", ".envrc", ".dev.vars", ".htpasswd", "terraform.tfstate",
-         "terraform.tfstate.backup"}
+         "terraform.tfstate.backup", "oauth_creds.json", "application_default_credentials.json", "credentials.db",
+         "access_tokens.db"}
 SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".tfvars")
 # Dotenv files (.env, .env.prod, .env-prod, prod.env) and private SSH keys, never their .pub halves.
 PATTERN = re.compile(r"\.env([.-].+)?|.+\.env|id_(rsa|dsa|ecdsa|ed25519)(_sk)?")
 # Code that reads the environment (process.env, import.meta.env) names no file.
 CODE_ENV = re.compile(r".*(process|meta|this|self|ctx|context|deno|bun)\.env")
+# Credential stores whose own name is ordinary (hosts.yml, config.json, config): the folders above it make each one
+# a secret, so it is matched as the end of a path, and an Ansible inventory/hosts.yml or a project's config.json is not.
+STORES = (".config/gh/hosts.yml", ".docker/config.json", ".kube/config")
 BRACES = re.compile(r"\{[^{}]*(,|\.\.)[^{}]*\}")
 WALK_LIMIT = 10000
 
@@ -24,6 +29,45 @@ def is_secret(name):
     if name in TEMPLATES or CODE_ENV.fullmatch(name):
         return False
     return bool(PATTERN.fullmatch(name)) or name in NAMES or name.endswith(SUFFIXES)
+
+
+def secret_store(path):
+    """The credential store a path ends in, or "": normalized (.kube//config, .kube/x/../config) and case folded."""
+    path = posixpath.normpath(path.replace("\\", "/")).lower()
+    return next((store for store in STORES if path == store or path.endswith("/" + store)), "")
+
+
+def store_tail(words, store):
+    """Whether the last words match the store's last parts, a dot folder only by a pattern that starts with a dot,
+    as the shell asks (~/.kube/c*, ~/.*/config, never */config)."""
+    wanted = store.split("/")[-len(words):]
+    return len(wanted) == len(words) and all(
+        fnmatch.fnmatchcase(name, part) and (part[:1] == "." or name[:1] != ".") for name, part in zip(wanted, words))
+
+
+def named_stores(pattern):
+    """The stores a glob names wherever it expands (~/.kube/c*, $HOME/.config/g?/*)."""
+    parts = shell_pattern(posixpath.normpath(pattern)).lower().split("/")
+    return {store for store in STORES
+            if len(parts) > store.count("/") and store_tail(parts[-store.count("/") - 1:], store)}
+
+
+def joined_stores(words):
+    """The stores two words reach together, one naming a folder of the store and the other what lies under it, as a
+    cd, a variable or find joins them (cd ~/.config/gh && cat hosts.yml, D=~/.kube; cat $D/c*). Each store, with
+    the words that reach it."""
+    found = {}
+    paths = [(w, shell_pattern(posixpath.normpath(w)).lower()) for w in words if w]
+    for store in STORES:
+        parts = store.split("/")
+        for cut in range(1, len(parts)):
+            folder, rest = "/".join(parts[:cut]), len(parts) - cut
+            holders = [w for w, p in paths if p == folder or p.endswith("/" + folder)]
+            under = [w for w, p in paths
+                     if len(p.split("/")) >= rest and store_tail(p.split("/")[-rest:], store)]
+            if holders and under:
+                found.setdefault(store, set()).update(holders[:1] + under[:1])
+    return found
 
 
 def secret_under(directory, follow=False, hidden=True, keep=None):
@@ -42,6 +86,9 @@ def secret_under(directory, follow=False, hidden=True, keep=None):
             target = os.path.basename(os.path.realpath(path)) if os.path.islink(path) else name
             if is_secret(name) or is_secret(target):
                 return target
+            store = secret_store(path) or secret_store(os.path.realpath(path))
+            if store:
+                return store
     return ""
 
 

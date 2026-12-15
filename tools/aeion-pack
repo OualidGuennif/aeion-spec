@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# Spec: knowledge/components/aeion-packs.md
+"""Inspect and validate declarative Aeion Packs (packs/*/pack.toml).
+
+    tools/aeion-pack list [--json]
+    tools/aeion-pack show <pack|human|factory> [--json]
+    tools/aeion-pack validate [--json]
+    tools/aeion-pack status [--json]
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / ".claude/hooks"))
+import aeion_packs as packs  # noqa: E402
+import aeion_settings as settings  # noqa: E402
+
+
+def cmd_list(root, as_json):
+    try:
+        loaded = {name: packs.load_pack(root, name) for name in packs.discover_packs(root)}
+    except packs.PackError as exc:
+        print(f"aeion-pack: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        out = [
+            {
+                "id": p["id"],
+                "version": p["version"],
+                "profile_alias": p["profile_alias"],
+                "pack_sha256": p["pack_sha256"],
+                "formulas": sorted(p["formulas"]),
+            }
+            for p in loaded.values()
+        ]
+        print(json.dumps({"packs": out}, indent=2))
+        return 0
+    for p in loaded.values():
+        alias = f" (profile: {p['profile_alias']})" if p["profile_alias"] else ""
+        print(f"{p['id']}@{p['version']}{alias}  sha256:{p['pack_sha256'][:12]}")
+    return 0
+
+
+def cmd_show(root, target, as_json):
+    pack_id = packs.PROFILE_TO_PACK.get(target, target)
+    try:
+        pack = packs.load_pack(root, pack_id)
+    except packs.PackError as exc:
+        print(f"aeion-pack: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(pack, indent=2))
+        return 0
+    print(f"pack: {pack['id']}@{pack['version']} ({pack['schema']})")
+    if pack["profile_alias"]:
+        print(f"profile_alias: {pack['profile_alias']}")
+    print(f"pack_sha256: {pack['pack_sha256']}")
+    print(f"sign_off: {pack['sign_off']['mode']} (per_session_receipt={pack['sign_off']['per_session_receipt']})")
+    print(f"skills.include ({len(pack['skills']['include'])}): {', '.join(pack['skills']['include'])}")
+    print(f"skills.exclude ({len(pack['skills']['exclude'])}): {', '.join(pack['skills']['exclude'])}")
+    if pack["formulas"]:
+        print("formulas:")
+        for key, info in pack["formulas"].items():
+            print(f"  {key}: {info['path']} ({info['id']}@{info['version']}, tier={info['tier']}, steps={info['steps']})")
+    print(f"checks.required ({len(pack['checks']['required'])}): {', '.join(pack['checks']['required'])}")
+    return 0
+
+
+def cmd_validate(root, as_json):
+    try:
+        loaded = packs.validate_all_packs(root, check_repo_refs=True)
+    except packs.PackError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"aeion-pack validate: FAIL — {exc}", file=sys.stderr)
+        return 1
+    summary = {name: {"version": p["version"], "pack_sha256": p["pack_sha256"]} for name, p in loaded.items()}
+    if as_json:
+        print(json.dumps({"ok": True, "packs": summary}, indent=2))
+    else:
+        print(f"aeion-pack validate: PASS ({len(loaded)} pack(s): {', '.join(sorted(loaded))})")
+    return 0
+
+
+def cmd_status(root, as_json):
+    prof, source, prof_problem = settings.profile(root)
+    pack, pack_problem = packs.resolve_profile_pack(root, prof)
+    marker_path = root / ".aeion-template"
+    marker = marker_path.read_text(encoding="utf-8").strip() if marker_path.is_file() else None
+    payload = {
+        "profile": prof,
+        "profile_source": source,
+        "profile_problem": prof_problem,
+        "template_marker": marker,
+        "pack_id": pack["id"] if pack else None,
+        "pack_version": pack["version"] if pack else None,
+        "pack_sha256": pack["pack_sha256"] if pack else None,
+        "pack_problem": pack_problem,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"profile: {prof}" + (f" (from {source})" if source else ""))
+        if marker:
+            print(f"template: {marker}")
+        if pack:
+            print(f"pack: {pack['id']}@{pack['version']} sha256:{pack['pack_sha256'][:12]}")
+        elif pack_problem:
+            print(f"pack: invalid ({pack_problem})", file=sys.stderr)
+        else:
+            print("pack: none (legacy clone without packs/)")
+    return 1 if pack_problem else 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Inspect and validate Aeion Packs", allow_abbrev=False)
+    parser.add_argument("--root", default=str(ROOT), help="project root")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("list", "validate", "status"):
+        p = sub.add_parser(name, allow_abbrev=False)
+        p.add_argument("--json", action="store_true", dest="as_json")
+    show_p = sub.add_parser("show", allow_abbrev=False)
+    show_p.add_argument("target")
+    show_p.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    if args.command == "list":
+        return cmd_list(root, args.as_json)
+    if args.command == "show":
+        return cmd_show(root, args.target, args.as_json)
+    if args.command == "validate":
+        return cmd_validate(root, args.as_json)
+    return cmd_status(root, args.as_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

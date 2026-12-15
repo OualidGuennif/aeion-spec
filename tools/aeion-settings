@@ -1,15 +1,33 @@
 #!/usr/bin/env python3
 # Spec: knowledge/components/framework-mode.md
-"""The owner's switch for the doc gate and framework mode; the agent's guards refuse its write commands.
+"""The owner's switch for the doc gate, framework mode and execution profile; the agent's guards refuse its write commands.
 
     tools/aeion-settings                          show the settings and where each one comes from
     tools/aeion-settings doc-gate enforce|warn|off
+    tools/aeion-settings --profile human|factory  set the execution profile (alias: profile human|factory)
+    tools/aeion-settings skills [--json]          list active and muted native skills for the current profile
+    tools/aeion-settings sign-off SESSION [--json]
+                                                  read-only: whether SESSION's factory receipt was written by
+                                                  its latest run (the run marker) and passed for every input
+                                                  as it is now (HEAD, working tree, edits, base)
+    tools/aeion-settings sign-off SESSION --run [--json]
+                                                  factory profile only: run the Stop hook's checks now,
+                                                  write SESSION's receipt and run marker as the hook does,
+                                                  print the findings, then the verdict above; exits 1 when
+                                                  this run reported any finding, even if the receipt reads
+                                                  current; marks no finding as seen, so the real Stop still
+                                                  blocks once
     tools/aeion-settings framework [URL]          connect: asks for the address when none is given,
                                                   checks /health/ready and the version, then saves it
     tools/aeion-settings framework off            framework mode off
 
-Exit 0 when the setting is saved or shown, 1 when the service or the address is refused, 2 on usage."""
+Exit 0 when the setting is saved or shown, or the receipt is current; 1 when the service or the address
+is refused, or the receipt is missing, another session's, needs_fix or stale (also not the latest run's), the
+session is unbound (a per-clone key without a native session id or nonce), or --run reported a finding; 2 on
+usage, and for --run outside the factory profile."""
 import argparse
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +39,14 @@ import aeion_settings as settings  # noqa: E402
 def show(root):
     mode, problem = settings.doc_gate(root)
     print(f"doc gate: {mode}" + (f" ({problem})" if problem else ""))
+    prof, prof_source, prof_problem = settings.profile(root)
+    if prof_problem:
+        print(f"profile: {prof} ({prof_problem})")
+    elif prof_source:
+        origin = "AEION_PROFILE" if prof_source == "env" else settings.SETTINGS
+        print(f"profile: {prof} (from {origin})")
+    else:
+        print(f"profile: {prof}")
     url, source, problem = settings.framework(root)
     if problem:
         print(f"framework: off ({problem})")
@@ -29,6 +55,74 @@ def show(root):
     else:
         print(f"framework: on → {url} (from {'AEION_FRAMEWORK_URL' if source == 'env' else settings.SETTINGS})")
     return 0
+
+
+def set_profile(root, value):
+    data, problem = settings.load(root)
+    settings.save(root, {**data, "profile": value})
+    print(f"profile: {value}" + (f" (the unreadable file was replaced: {problem})" if problem else ""))
+    return 0
+
+
+def show_skills(root, as_json=False):
+    result = settings.skill_set(root)
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"profile: {result['profile']}")
+        print("active: " + (", ".join(result["active"]) or "(none)"))
+        print("muted: " + (", ".join(result["muted"]) or "(none)"))
+    return 0
+
+
+def check_sign_off(root, session, as_json=False, run=False):
+    # The id names a file: one that could not have been written is refused before anything is read.
+    if not settings.SESSION_ID.fullmatch(session):
+        print("sign-off: the session id must be 1 to 100 letters, digits, '_' or '-'", file=sys.stderr)
+        return 2
+    findings = run_sign_off(root, session) if run else None
+    if findings is False:
+        return 2
+    code, detail = settings.sign_off_check(root, session)
+    # An unbound id (a per-clone key without a native session id or nonce) names no receipt.
+    report = settings.sign_off_report(session) or "no receipt"
+    # A run that just reported a finding is never a pass, whatever receipt reads current.
+    result = 1 if findings else code
+    if as_json:
+        print(json.dumps({"session": session, "receipt": report, "current": code == 0,
+                          "reason": None if code == 0 else detail,
+                          **({"findings": findings} if run else {})}, indent=2))
+        return result
+    for finding in findings or []:
+        print(f"finding: {finding}")
+    if code == 0:
+        print(f"sign-off: pass, current ({report}, HEAD {detail['head']}, checked {detail.get('checked_at')})")
+    else:
+        print(f"sign-off: not current: {detail} ({report})")
+    return result
+
+
+def run_sign_off(root, session):
+    """The Stop hook's own checks for session, now: its findings, or False when refused (human profile)."""
+    # The human profile's sign-off is a reminder to a person at the stop, not a receipt: nothing to run or write.
+    if settings.profile(root)[0] != "factory":
+        print("sign-off: --run is for the factory profile only; nothing was checked or written", file=sys.stderr)
+        return False
+    # on_demand: the hook prints its findings instead of blocking and marks none as seen.
+    event = {"hook_event_name": "Stop", "session_id": session, "stop_hook_active": False, "on_demand": True}
+    try:
+        done = subprocess.run([sys.executable, str(root / ".claude/hooks/sign-off.py")], cwd=root, capture_output=True,
+                              text=True, input=json.dumps(event), timeout=300)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A check that did not run may not have moved the run marker: it is a finding, never a quiet pass.
+        print(f"sign-off: the check could not run ({type(error).__name__})", file=sys.stderr)
+        return [f"the check could not run ({type(error).__name__})"]
+    sys.stderr.write(done.stderr)
+    findings = [line for line in done.stdout.splitlines() if line.strip()]
+    if done.returncode:
+        print(f"sign-off: the check failed (exit {done.returncode})", file=sys.stderr)
+        findings.append(f"the check failed (exit {done.returncode})")
+    return findings
 
 
 def connect(root, url):
@@ -61,15 +155,30 @@ def connect(root, url):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0], allow_abbrev=False)
     parser.add_argument("--root", default=str(ROOT), help="project root (tests)")
+    parser.add_argument("--profile", choices=settings.PROFILES, dest="profile_flag",
+                        help="set execution profile (human or factory)")
     sub = parser.add_subparsers(dest="command")
-    gate = sub.add_parser("doc-gate")
+    gate = sub.add_parser("doc-gate", allow_abbrev=False)
     gate.add_argument("mode", choices=settings.GATES)
-    framework = sub.add_parser("framework")
+    prof = sub.add_parser("profile", allow_abbrev=False)
+    prof.add_argument("mode", choices=settings.PROFILES)
+    skills = sub.add_parser("skills", allow_abbrev=False)
+    skills.add_argument("--json", action="store_true", dest="as_json")
+    sign_off = sub.add_parser("sign-off", allow_abbrev=False)
+    sign_off.add_argument("session")
+    sign_off.add_argument("--json", action="store_true", dest="as_json")
+    sign_off.add_argument("--run", action="store_true", help="factory profile: run the Stop hook's checks now")
+    framework = sub.add_parser("framework", allow_abbrev=False)
     framework.add_argument("url", nargs="?")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
+    if args.profile_flag is not None:
+        if args.command is not None:
+            print("aeion-settings: --profile cannot be combined with a subcommand", file=sys.stderr)
+            return 2
+        return set_profile(root, args.profile_flag)
     if args.command is None:
         return show(root)
     if args.command == "doc-gate":
@@ -77,6 +186,12 @@ def main(argv):
         settings.save(root, {**data, "doc_gate": args.mode})
         print(f"doc gate: {args.mode}" + (f" (the unreadable file was replaced: {problem})" if problem else ""))
         return 0
+    if args.command == "profile":
+        return set_profile(root, args.mode)
+    if args.command == "skills":
+        return show_skills(root, as_json=args.as_json)
+    if args.command == "sign-off":
+        return check_sign_off(root, args.session, as_json=args.as_json, run=args.run)
     if args.url == "off":
         data, _ = settings.load(root)
         data.pop("framework", None)

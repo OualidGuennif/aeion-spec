@@ -23,6 +23,46 @@ class RepoHealthTests(unittest.TestCase):
         shutil.copy(TOOL, self.tool)
         (self.root / ".claude/hooks").mkdir(parents=True)
         shutil.copy(FILES, self.root / ".claude/hooks/project_files.py")
+        shutil.copy(FILES.with_name("handovers.py"), self.root / ".claude/hooks/handovers.py")
+
+    def repository(self):
+        """A repository whose only untracked files are the copied tool, which git ignores: the check counts
+        untracked files too, and the fixture's own tooling is not the project under test."""
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / ".git/info/exclude").write_text("tools/\n.claude/\n")
+
+    def test_unfilled_handovers_warn_past_twenty_and_never_fail(self):
+        folder = self.root / "work/handovers"
+        folder.mkdir(parents=True)
+        for n in range(21):
+            (folder / f"pi-{n}.md").write_text(f"# Handover pi-{n}\n\n## Scope\nTODO\n")
+        (folder / "written.md").write_text("# Handover written\n\n## Scope\nthe task\n")
+        result = self.check_health()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARN 21 unfilled handover skeletons", result.stdout)
+        self.assertEqual(json.loads(self.check_health("--json").stdout)["unfilled_handovers"], 21)
+        (folder / "pi-0.md").unlink()
+        self.assertNotIn("WARN", self.check_health().stdout)
+
+    def test_growth_warnings_name_the_place_and_never_fail(self):
+        # A long file, a crowded folder and an app without a README are advice: the exit code stays 0.
+        (self.root / "apps/web/src").mkdir(parents=True)
+        (self.root / "apps/web/src/long.py").write_text("value = 1\n" * 601)
+        (self.root / "crowded").mkdir()
+        for n in range(26):
+            (self.root / f"crowded/part{n}.py").write_text("value = 1\n")
+        result = self.check_health()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARN 1 source file(s) over 600 lines (apps/web/src/long.py)", result.stdout)
+        self.assertIn("WARN 1 folder(s) with more than 25 source files (crowded)", result.stdout)
+        self.assertIn("WARN no README.md in apps/web", result.stdout)
+        card = json.loads(self.check_health("--json").stdout)
+        self.assertEqual(card["apps_or_packages_without_readme"], ["apps/web"])
+        self.assertEqual(card["folders_over_25_source_files"], ["crowded"])
+        (self.root / "apps/web/README.md").write_text("# Web\n")
+        (self.root / "apps/web/src/long.py").write_text("value = 1\n" * 600)
+        (self.root / "crowded/part0.py").unlink()
+        self.assertNotIn("WARN", self.check_health().stdout)
 
     def check_health(self, *args):
         return subprocess.run([sys.executable, str(self.tool), *args], cwd=self.root,
@@ -121,6 +161,7 @@ class RepoHealthTests(unittest.TestCase):
         (nested / ".claude/hooks").mkdir(parents=True)
         shutil.copy(TOOL, nested / "tools/repo-health/repo-health")
         shutil.copy(FILES, nested / ".claude/hooks/project_files.py")
+        shutil.copy(FILES.with_name("handovers.py"), nested / ".claude/hooks/handovers.py")
         (nested / "big.py").write_text("value = 1\n" * 1501)
         result = subprocess.run([sys.executable, str(nested / "tools/repo-health/repo-health"), "--json"], cwd=nested,
                                 capture_output=True, text=True, timeout=10)
@@ -140,7 +181,7 @@ class RepoHealthTests(unittest.TestCase):
         self.assertIn("repo-health:", result.stdout)
 
     def test_accented_source_is_checked_against_the_size_cap(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.repository()
         source = self.root / "café.py"
         source.write_text("value = 1\n" * 1501)
         subprocess.run(["git", "add", "café.py"], cwd=self.root, check=True)
@@ -153,7 +194,7 @@ class RepoHealthTests(unittest.TestCase):
 
 
     def test_extensionless_script_is_checked_and_plain_text_is_not(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.repository()
         (self.root / "refresh").write_text("#!/usr/bin/env python3\n" + "value = 1\n" * 1501)
         (self.root / "LICENSE").write_text("text\n" * 1501)
         subprocess.run(["git", "add", "refresh", "LICENSE"], cwd=self.root, check=True)
@@ -161,6 +202,19 @@ class RepoHealthTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         card = json.loads(result.stdout)
         self.assertEqual(card["files_over_1500_lines"], ["refresh"])
+        self.assertEqual(card["source_files_checked"], 1)
+
+    def test_untracked_work_is_checked_too(self):
+        # Local mode keeps the work uncommitted: a report on tracked files alone read "0 big files" over it.
+        self.repository()
+        (self.root / "app").mkdir()
+        (self.root / "app/big.py").write_text("value = 1\n" * 1501)
+        (self.root / "build.log").write_text("line\n" * 1501)
+        (self.root / ".gitignore").write_text("*.log\n")
+        result = self.check_health("--json")
+        self.assertEqual(result.returncode, 1)
+        card = json.loads(result.stdout)
+        self.assertEqual(card["files_over_1500_lines"], ["app/big.py"])
         self.assertEqual(card["source_files_checked"], 1)
 
 

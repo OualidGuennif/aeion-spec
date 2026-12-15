@@ -24,7 +24,8 @@ sources:
 
 # Native skills and passive source guidance
 
-Æion Template keeps its seventeen task skills (`framework` among them, for framework mode) and adds one selector, `skill-route`.
+Æion Template keeps its native task skills (`framework` for framework mode, plus `factory-run` and `goldfish-spec` for the headless `factory` profile) and one selector, `skill-route`.
+`tools/aeion-settings --profile factory` (or `AEION_PROFILE=factory`) switches the active skill set without mutating tracked files: `factory` activates `factory-run` and `goldfish-spec` while muting human-only maintenance skills (`adopt`, `pr-taste`, `retro`, `tech-watch`, `template-update`); the default `human` profile does the inverse (`tools/aeion-settings skills [--json]`).
 It does not activate a second skill framework or register a source library globally.
 The [selector](../../.claude/skills/skill-route/SKILL.md) gives native guidance priority;
 copied source material supplies a concrete missing technique only when useful.
@@ -62,7 +63,7 @@ findings each keep their own authorization boundary.
 `tools/skills/lint` checks every folder under `.agents/skills/` that holds a `SKILL.md`:
 a `name` matching its folder, a description of at most 1024 characters that names its
 trigger, a body of at most 150 lines, and no name declared twice. It prints one
-`FAIL <folder>: <reason>` line per violation and exits 1, or `PASS: 17 skills`. The trigger
+`FAIL <folder>: <reason>` line per violation and exits 1, or `PASS: <n> skills`. The trigger
 rule accepts the forms the native set uses: `when`, `whenever`, `before`, `after`,
 `monthly`, `weekly`, `periodic` or `at the end`. `tools/skills/tests/test_lint.py` holds the
 fixtures and `tools/template-tests` runs it.

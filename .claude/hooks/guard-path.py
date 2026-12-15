@@ -6,9 +6,11 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 from pathlib import Path, PurePosixPath
-from secret_names import brace_variants, inside_git, is_secret, named_secrets, secret_under, shell_pattern
+from secret_names import (brace_variants, inside_git, is_secret, named_secrets, named_stores, secret_store,
+                          secret_under, shell_pattern)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -20,6 +22,52 @@ INTAKE_REASON = ("bounded intake: use a Read window of at most 400 lines, head -
 def deny(reason):
     print(f"Blocked by .claude/hooks/guard-path.py: {reason} (knowledge/policies/security.md).", file=sys.stderr)
     sys.exit(2)
+
+
+# The loops that read text from outside (forge, web) and publish what they write.
+PUBLISHING = {"middle", "outer", "docs", "security", "watch", "review"}
+# What they may still read under .aeion/: their own bodies, and the diff the CI review is given.
+LOOP_INPUTS = {(".aeion", "loop-bodies"), (".aeion", "tmp", "pr.diff")}
+
+
+def main_checkout():
+    """The main checkout of this repository: a loop in a worktree still names the project by it."""
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ROOT
+    return Path(done.stdout.strip()).resolve().parent if done.returncode == 0 and done.stdout.strip() else ROOT
+
+
+def local_state(target):
+    """The project-relative path of a local-state or ignored file, or None; an unverifiable path counts."""
+    try:
+        rel = target.relative_to(ROOT)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts or any(parts[:len(allowed)] == allowed for allowed in LOOP_INPUTS):
+        return None
+    if parts[0] == ".aeion" or parts[:2] == ("work", "handovers") \
+            or re.search(r"\.sqlite\d*(-wal|-shm|-journal)?$", rel.name, re.IGNORECASE):
+        return str(rel)
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--", str(rel)],
+                              capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return f"{rel}: whether it is ignored could not be verified"
+    if done.returncode == 1:
+        return None
+    return str(rel) if done.returncode == 0 else f"{rel}: whether it is ignored could not be verified"
+
+
+def glob_reaches_local_state(pattern):
+    """Whether a Glob pattern may list local state: absolute, through .., a wildcard dot folder, or a named one."""
+    parts = PurePosixPath(pattern.lower()).parts
+    return pattern.startswith(("/", "~", "\\")) or any(
+        part == ".." or part.startswith(".aeion") or part == "handovers" or "sqlite" in part
+        or (part.startswith(".") and any(c in part for c in "*?[{")) for part in parts)
 
 
 def check_intake(path, tool, data):
@@ -91,9 +139,9 @@ if ("file_path" not in tool_input and "path" not in tool_input
         and isinstance(tool_input.get("target_directory"), str)):
     tool_input["file_path"] = tool_input["target_directory"]
 path = tool_input.get("file_path", tool_input.get("filePath", tool_input.get("path", tool_input.get("notebook_path"))))
-if path is None and event.get("tool_name") == "Grep":
+if path is None and event.get("tool_name") in {"Grep", "Glob"}:
     path = ""
-elif not isinstance(path, str) or (not path and event.get("tool_name") != "Grep"):
+elif not isinstance(path, str) or (not path and event.get("tool_name") not in {"Grep", "Glob"}):
     deny("the tool path must be a nonempty string")
 if "\0" in path:
     deny("the tool path contains a null byte")
@@ -105,8 +153,10 @@ except (OSError, RuntimeError):
     deny("the path could not be resolved; name the file itself")
 for candidate in paths:
     name = PurePosixPath(candidate).name
-    if is_secret(name):
-        print(f"Blocked by .claude/hooks/guard-path.py: {name} holds secrets and is never opened "
+    # A credential store with an ordinary name (.kube/config) is told by the folders above it.
+    held = name if is_secret(name) else secret_store(candidate)
+    if held:
+        print(f"Blocked by .claude/hooks/guard-path.py: {held} holds secrets and is never opened "
               f"(knowledge/policies/security.md).", file=sys.stderr)
         sys.exit(2)
     # Writing the git config file sets aeion.mode or core.hooksPath without guard-bash's git config checks.
@@ -121,23 +171,42 @@ for candidate in paths:
 target = Path(paths[-1]) if path else Path(cwd).resolve()
 # A loop reads and writes its own project only; the retro also reads this project's session transcripts.
 loop = os.environ.get("AEION_LOOP")
+reads = event.get("tool_name") in {"Read", "Grep", "Glob"}
 if loop:
     allowed = [ROOT]
-    if loop == "retro" and event.get("tool_name") in {"Read", "Grep", "Glob"}:
-        allowed.append(Path.home() / ".claude/projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(ROOT)))
+    if loop == "retro" and reads:
+        projects = Path.home().resolve() / ".claude/projects"
+        for checkout in dict.fromkeys((main_checkout(), ROOT)):
+            allowed.append(projects / re.sub(r"[^A-Za-z0-9-]", "-", str(checkout)))
     if not any(target == a or a in target.parents for a in allowed):
         deny(f"the {loop} loop works inside {ROOT} only")
+    # The retro turns comments into proposals a human reviews; a skill or rule it wrote would run in later sessions.
+    proposals = ROOT / ".aeion/retro-proposals"
+    if loop == "retro" and not reads and not (target == proposals or proposals in target.parents):
+        deny("the retro loop writes only under .aeion/retro-proposals/; the owner moves the proposals it keeps")
+    # A job that reads outside text and publishes could post what it reads: no local state, no ignored file.
+    if loop in PUBLISHING and reads:
+        found = local_state(target)
+        if found:
+            deny(f"the {loop} loop reads outside text and publishes, so it reads no ignored or local-state file ({found})")
+        # A Glob pattern names what it lists: none under local state, none through .. or from /.
+        pattern = tool_input.get("pattern") if event.get("tool_name") == "Glob" else ""
+        if not isinstance(pattern, str) or glob_reaches_local_state(pattern):
+            deny(f"the {loop} loop reads outside text and publishes, so it lists no ignored or local-state file "
+                 f"(Glob {pattern!r}); name a tracked folder")
 # Grep's glob filter picks the files it reads, so a glob that names a secret is a read of it.
 names = None
 if event.get("tool_name") == "Grep" and tool_input.get("glob") is not None:
     if not isinstance(tool_input["glob"], str):
         deny("the Grep glob must be a string")
     try:
-        names = [PurePosixPath(p).name for p in brace_variants(tool_input["glob"])]
+        variants = brace_variants(tool_input["glob"])
     except ValueError:
         deny("the Grep glob could not be verified; name the files explicitly")
+    names = [PurePosixPath(p).name for p in variants]
     # A negated glob (!.env) leaves a file out, so it names nothing that is read.
-    if any(is_secret(n) or named_secrets(n) for n in names if not n.startswith("!")):
+    if any(is_secret(n) or named_secrets(n) for n in names if not n.startswith("!")) or any(
+            named_stores(v) for v in variants if not v.startswith("!")):
         deny("the Grep glob names a secret file, which is never opened")
 # Outside a git work tree Grep honours no .gitignore and reads every file under its folder.
 if event.get("tool_name") == "Grep" and target.is_dir() and not inside_git(target):

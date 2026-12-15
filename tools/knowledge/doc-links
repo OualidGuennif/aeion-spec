@@ -4,17 +4,24 @@
     tools/knowledge/doc-links                      every link resolves (L1, L2)
     tools/knowledge/doc-links --for FILE           the docs that cover FILE, one per line
     tools/knowledge/doc-links --diff BASE          also L3: code changed since BASE whose doc did not
-    tools/knowledge/doc-links --diff BASE --worktree   the same, counting uncommitted changes too
+    tools/knowledge/doc-links --diff BASE --worktree   the same for the tree a commit would take, against the merge
+                                                       base: the index when something is staged, otherwise the
+                                                       working tree as `git add -A` would stage it
 
 Doc to code: a concept's frontmatter `sources: - resource: ../../path`. Code to doc: one header line
 `Spec: knowledge/<doc>.md`, whose doc must list the file (or a folder holding it) in its sources (L4). L3 passes when the doc changed too, or when a commit since BASE says
-`Docs-Checked: knowledge/<doc>.md` (with the reason). Directory sources are checked for existence
-only, so one file changing inside them asks for nothing. Spec: knowledge/policies/specs-first.md.
+`Docs-Checked: knowledge/<doc>.md` (with the reason). A directory source covers every file under it
+for `--for`, so the doc gate names its doc; L3 still asks for nothing when one file inside it changes.
+With --worktree only L3 follows the index; L1, L2 and L4 still read the files in the working tree.
+Spec: knowledge/policies/specs-first.md.
 """
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,10 +41,12 @@ EXCLUDED_PARTS = {"vendor", "node_modules", ".aeion", ".venv", "__pycache__", ".
 SKIP_PREFIXES = ()
 
 
-def git(*args):
+def git(*args, index=None):
+    """git's output; index names another index file to read and write than the repository's own."""
+    env = {**os.environ, "GIT_INDEX_FILE": index} if index else None
     try:
         result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
-                                errors="surrogateescape", check=False)
+                                errors="surrogateescape", check=False, env=env)
     except OSError as error:
         print(f"FAIL Git {args[0]} could not run: {error.strerror}", file=sys.stderr)
         sys.exit(1)
@@ -70,10 +79,11 @@ def doc_sources(doc: Path):
     return out
 
 
-def tracked_headers():
+def tracked_headers(untracked=False):
     """Yield bounded leading metadata, without reading known secrets or following file symlinks."""
     try:
-        files = project_files(ROOT)
+        # --worktree checks the tree about to be committed, so a new file's Spec: header counts before it is added.
+        files = project_files(ROOT, untracked=untracked)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"FAIL Git file listing failed: {error}", file=sys.stderr)
         sys.exit(1)
@@ -136,9 +146,10 @@ def base_coverage(base, changed):
     return coverage
 
 
-def collect():
-    """The broken links, and coverage: file -> the docs that cover it exactly (no directories)."""
-    problems, coverage, declared = [], {}, {}
+def collect(untracked=False):
+    """The broken links, coverage (file -> the docs that list it exactly) and folders (directory -> the docs that
+    list it), which only --for reads."""
+    problems, coverage, declared, folders = [], {}, {}, {}
     for doc in sorted((ROOT / "knowledge").rglob("*.md")):
         rel_doc = doc.relative_to(ROOT).as_posix()
         if rel_doc.startswith(SKIP_PREFIXES):
@@ -150,7 +161,9 @@ def collect():
                 problems.append(f"RULE L2 {rel_doc}:{line} source {rel} does not exist; fix the path or drop the source.")
             elif target.is_file() and not rel.startswith("knowledge/"):
                 coverage.setdefault(rel, set()).add(rel_doc)
-    for path, text in tracked_headers():
+            elif target.is_dir() and rel not in {".", "knowledge"} and not rel.startswith("knowledge/"):
+                folders.setdefault(rel, set()).add(rel_doc)
+    for path, text in tracked_headers(untracked):
         for m in SPEC_RE.finditer(text):
             line = text[:m.start()].count("\n") + 1
             if not (ROOT / m.group(1)).is_file():
@@ -161,23 +174,41 @@ def collect():
             if not any(path == rel or path.startswith(rel + "/") for rel in declared.get(m.group(1), ())):
                 problems.append(f"RULE L4 {path}:{line} names {m.group(1)} as its spec, but the doc's sources omit it; "
                                 "add it as a `resource:` to that doc's frontmatter.")
-    return problems, coverage
+    return problems, coverage, folders
 
 
-def changed_since(base: str, worktree: bool):
-    files = set(git("diff", "--name-only", "-z", f"{base}...HEAD").split("\0")) - {""}
-    if worktree:
-        files |= set(git("diff", "--name-only", "-z", "HEAD").split("\0")) - {""}
-        files |= set(git("ls-files", "--others", "--exclude-standard", "-z").split("\0")) - {""}
+def compared(base: str, worktree: bool, scratch: str):
+    """The `git diff` arguments of the change: CI's `base...HEAD`; with --worktree the tree a commit would take
+    against the merge base alone (same rename settings, no union of diffs). git commit takes the index, so when
+    something is staged that is the index, untracked files left out. Otherwise it is what `git add -A` would
+    stage, built in a copy of the index under scratch: untracked files included, and a file a commit deleted
+    but the working tree restored unchanged is unchanged (`git diff <merge-base>` calls it deleted, and
+    `ls-files --others` untracked). Returns those arguments and the index file they read (None: the real one)."""
+    if not worktree:
+        return [f"{base}...HEAD"], None
+    merge_base = git("merge-base", base, "HEAD").strip()
+    if git("diff", "--cached", "--name-only", "-z", "HEAD"):
+        return ["--cached", merge_base], None
+    index = str(Path(scratch) / "index")
+    try:
+        # copy2 keeps the index mtime, which git's racy-entry check compares with each file's.
+        shutil.copy2(git("rev-parse", "--path-format=absolute", "--git-path", "index").strip(), index)
+    except FileNotFoundError:
+        # No index yet: git starts from an empty one, as it would in place.
+        pass
+    git("add", "-A", index=index)
+    return ["--cached", merge_base], index
+
+
+def changed_since(base: str, against: list, index):
+    files = set(git("diff", "--name-only", "-z", *against, index=index).split("\0")) - {""}
     messages = git("log", "--format=%B", f"{base}..HEAD")
     return files, set(CHECKED_RE.findall(messages))
 
 
-def only_link_lines(path: str, base: str, worktree: bool) -> bool:
+def only_link_lines(path: str, against: list, index) -> bool:
     """True when the change to `path` only adds or removes Spec: lines and blank lines: no fact moved."""
-    diff = git("diff", "-U0", f"{base}...HEAD", "--", path)
-    if worktree:
-        diff += git("diff", "-U0", "HEAD", "--", path)
+    diff = git("diff", "-U0", *against, "--", path, index=index)
     changed = [l[1:] for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))]
     return bool(changed) and all(not l.strip() or SPEC_LINE_RE.fullmatch(l) for l in changed)
 
@@ -192,12 +223,17 @@ def main(argv):
     global ROOT
     if args.root:
         ROOT = Path(args.root).resolve()
-    problems, coverage = collect()
+    problems, coverage, folders = collect(untracked=args.worktree)
 
-    # The docs covering one file, for the edit hook.
+    # The docs covering one file, for the edit hook. A folder source covers what it holds: an adopter listed
+    # `../../app` and edited every file under it without the gate naming the doc.
     if args.for_file:
         rel = Path(args.for_file).resolve().relative_to(ROOT).as_posix() if Path(args.for_file).is_absolute() else args.for_file
-        print("\n".join(sorted(coverage.get(rel, ()))))
+        docs = set(coverage.get(rel, ()))
+        for folder, named in folders.items():
+            if rel.startswith(folder + "/"):
+                docs |= named
+        print("\n".join(sorted(docs)))
         return 0
 
     # A change whose covering doc neither changed nor was declared checked.
@@ -206,12 +242,13 @@ def main(argv):
         if not git_active(ROOT):
             print("FAIL --diff needs a git repository; run without it in a plain folder.", file=sys.stderr)
             return 1
-        files, checked = changed_since(args.base, args.worktree)
-        for path, docs in base_coverage(args.base, files).items():
-            coverage.setdefault(path, set()).update(docs)
-        for path in sorted(files):
-            if path in coverage and only_link_lines(path, args.base, args.worktree):
-                continue
+        with tempfile.TemporaryDirectory(prefix="aeion-doc-links-") as scratch:
+            against, index = compared(args.base, args.worktree, scratch)
+            files, checked = changed_since(args.base, against, index)
+            for path, docs in base_coverage(args.base, files).items():
+                coverage.setdefault(path, set()).update(docs)
+            link_only = {path for path in files if path in coverage and only_link_lines(path, against, index)}
+        for path in sorted(files - link_only):
             for doc in sorted(coverage.get(path, ())):
                 if doc not in files and doc not in checked:
                     problems.append(f"RULE L3 {path} changed, {doc} did not: update it (skill okf-update), or add "

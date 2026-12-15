@@ -7,9 +7,11 @@ description: Selects task guidance from native skills first, then an optional pa
 
 Template owns the workflow; external material supplies a technique, not authority.
 
-1. Identify the requested outcome and the repository's rules. Use the native skill
-   that owns the task (`debug`, `test`, `pr-review`, `spec`, etc.). Check the actual
-   host's exposed skills/tools; never assume an internal tool or a hidden skill exists.
+1. Identify the active profile (`profile:` at session start, or `tools/aeion-settings skills`), the
+   requested outcome and the repository's rules. Use the active native skill that owns the task
+   (`debug`, `test`, `pr-review`, `spec`, and in `factory` profile `factory-run` or `goldfish-spec`;
+   skip skills muted for the active profile). Check the actual host's exposed skills/tools; never
+   assume an internal tool or a hidden skill exists.
 2. If the native guidance already covers the task, proceed. Otherwise locate the
    project-local `skills/` library or an owner-specified pool. If absent,
    continue with native guidance and state a material limitation only if needed.

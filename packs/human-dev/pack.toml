@@ -1,0 +1,40 @@
+schema = "aeion-pack/v1"
+id = "human-dev"
+version = "1.0.0"
+profile_alias = "human"
+description = "Interactive human development pack for Aeion Template repositories"
+
+[skills]
+include = [
+  "adopt",
+  "build",
+  "debug",
+  "framework",
+  "loop-triage",
+  "okf-update",
+  "plan",
+  "pr-review",
+  "pr-taste",
+  "retro",
+  "security-scan",
+  "ship",
+  "sign-off",
+  "skill-route",
+  "spec",
+  "tech-watch",
+  "template-update",
+  "test",
+]
+exclude = ["factory-run", "goldfish-spec"]
+
+[sign_off]
+mode = "interactive"
+per_session_receipt = false
+
+[checks]
+required = [
+  "tools/knowledge/knowledge-check",
+  "tools/knowledge/doc-links",
+  "tools/repo-health/repo-health",
+  "tools/template-tests",
+]
