@@ -6,6 +6,10 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-15
+
+- chore: update Æion Template to v4.7.0 (#16)
+
 ## [0.2.5] - 2026-12-12
 
 - Every API route except the archive upload now accepts only `application/json` request bodies
