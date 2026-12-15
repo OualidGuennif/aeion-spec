@@ -72,8 +72,8 @@ loops/orchestrator.sh <job> [--dry-run] [--issue N]
 #   outer     daily read-only health: production (read-only path), CI, open findings -> issues
 #   docs      daily docs drift: doc-links, knowledge-check, stale dates -> issues
 #   security  weekly codebase scan with /claude-security -> issues
-#   watch     monthly technical watch -> a tech-watch package via PR
-#   retro     weekly lessons from sessions and PR comments -> a PR of hooks, skills, preferences
+#   watch     monthly technical watch -> a tech-watch package; the orchestrator opens its PR
+#   retro     weekly lessons from sessions and PR comments -> proposals in .aeion/retro-proposals/
 ```
 
 Every job reads `env.local`, refuses to run while `LOOPS_ENABLED=false` (except `--dry-run`), and

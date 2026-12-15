@@ -1,0 +1,88 @@
+schema = "aeion-formula/v1"
+id = "critical-pr"
+version = "1.0.0"
+description = "Double-gate PR verification (Codex + zero-tool SecOps Sentinel) on CRITICAL repositories"
+
+[policy]
+tier = "CRITICAL"
+max_review_cycles = 5
+stagnation_threshold = 2
+watchdog_hours = 2
+daily_feature_cap_per_repo = 2
+sensitive_paths_require_passkey = true
+
+[vars]
+repo = { required = true }
+pr_number = { required = true, type = "int" }
+
+[[steps]]
+id = "quarantine_gate"
+kind = "control"
+handler = "wait_j14_undraft"
+description = "Honor trusted J+14 Draft quarantine marker"
+
+[[steps]]
+id = "upstream_gate"
+kind = "control"
+needs = ["quarantine_gate"]
+handler = "wait_upstream_dependency"
+description = "Hold watchdog while waiting on upstream repo release"
+
+[[steps]]
+id = "sensitive_files_gate"
+kind = "control"
+needs = ["upstream_gate"]
+handler = "check_sensitive_files"
+description = "Block auto-merge on sensitive workflow/deploy/env files"
+
+[[steps]]
+id = "bot_ci_kick"
+kind = "control"
+needs = ["sensitive_files_gate"]
+handler = "trigger_bot_pr_ci"
+description = "Trigger native CI on bot-opened PRs"
+
+[[steps]]
+id = "ci_green"
+kind = "control"
+needs = ["bot_ci_kick"]
+handler = "wait_ci_green"
+on_conflict = "work:auto_rebase"
+on_failure = "work:fix_ci"
+description = "Require 100% green CI check-runs on exact head_sha"
+
+[[steps]]
+id = "cap_check"
+kind = "control"
+needs = ["ci_green"]
+handler = "check_daily_merge_cap"
+description = "Enforce CRITICAL per-repo daily feature cap"
+
+[[steps]]
+id = "codex_review"
+kind = "work"
+needs = ["cap_check"]
+target = "codex:gpt-6.2-sol"
+fallback = "agy:gemini-4-neon-high"
+read_only = true
+on_changes_requested = "work:fix_review"
+description = "Primary cross-model review (Codex SOL 6.2)"
+
+[[steps]]
+id = "secops_review"
+kind = "work"
+needs = ["cap_check"]
+target = "secops-sentinel"
+tools = "none"
+read_only = true
+on_changes_requested = "work:fix_review"
+description = "Mandatory isolated zero-tool SecOps audit (parallel with Codex)"
+
+[[steps]]
+id = "merge_pr"
+kind = "control"
+needs = ["codex_review", "secops_review"]
+handler = "sha_locked_squash_merge"
+delete_branch = true
+close_paperclip = true
+description = "SHA-locked squash merge only when BOTH Codex and SecOps approve same head_sha"

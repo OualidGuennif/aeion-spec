@@ -38,6 +38,19 @@ For security, load the native `security-scan` skill when the diff crosses a real
 boundary. Dependency advisories must match the resolved version and reachable use;
 never invent a CVE from an old package name. Do not print secret values as proof.
 
+## User interface diff
+
+Review the rendered page, not only the code: a diff cannot show that a navigation is unusable on
+a phone. Take, or ask for, screenshots at 375 px and 1440 px and read them against
+`knowledge/policies/ui-ux.md`:
+
+- every changed screen has a way in and a way back on a phone, and nothing exists on hover only;
+- no horizontal scroll at 375 px, and one centred column at 1440 px;
+- the empty, loading and error states exist; values come from tokens, in light and dark;
+- the component doc's `## Interface` section matches what was built.
+
+An interface diff with no rendered evidence is reported as NOT OBSERVED, a finding, never a pass.
+
 ## Common false positives
 
 - Missing error handling already implemented by the caller or framework.

@@ -1,0 +1,96 @@
+schema = "aeion-formula/v1"
+id = "release-train"
+version = "1.0.0"
+description = "Release PR (develop -> main), GitHub Release tag, develop fast-forward, downstream wake, and deploy verify"
+
+[policy]
+tier = "CRITICAL"
+max_review_cycles = 5
+daily_release_cap_per_repo = 1
+sensitive_paths_require_passkey = true
+
+[vars]
+repo = { required = true }
+pr_number = { required = true, type = "int" }
+
+[[steps]]
+id = "develop_drain_gate"
+kind = "control"
+handler = "wait_develop_drain"
+description = "Hold Release PR review & watchdog while non-Draft develop PRs remain open"
+
+[[steps]]
+id = "sensitive_files_gate"
+kind = "control"
+needs = ["develop_drain_gate"]
+handler = "check_sensitive_files"
+description = "Verify release diff contains no unauthorized workflow/env edits"
+
+[[steps]]
+id = "ci_green"
+kind = "control"
+needs = ["sensitive_files_gate"]
+handler = "wait_ci_green"
+description = "Verify 100% green CI on release head_sha"
+
+[[steps]]
+id = "cap_check"
+kind = "control"
+needs = ["ci_green"]
+handler = "check_daily_merge_cap"
+description = "Separate Release PR daily quota (never starved by feature PR cap)"
+
+[[steps]]
+id = "codex_review"
+kind = "work"
+needs = ["cap_check"]
+target = "codex:gpt-6.2-sol"
+fallback = "agy:gemini-4-neon-high"
+read_only = true
+description = "Cross-model release diff review"
+
+[[steps]]
+id = "secops_review"
+kind = "work"
+needs = ["cap_check"]
+target = "secops-sentinel"
+tools = "none"
+read_only = true
+description = "Zero-tool SecOps release audit (required for CRITICAL repos)"
+
+[[steps]]
+id = "merge_pr"
+kind = "control"
+needs = ["codex_review", "secops_review"]
+handler = "sha_locked_merge_commit"
+delete_branch = false
+close_paperclip = true
+description = "Merge release PR into main with a merge commit, never a squash, so develop stays an ancestor of main"
+
+[[steps]]
+id = "publish_release"
+kind = "control"
+needs = ["merge_pr"]
+handler = "publish_github_release"
+description = "Publish immutable SemVer GitHub tag & Release"
+
+[[steps]]
+id = "ff_develop"
+kind = "control"
+needs = ["publish_release"]
+handler = "fast_forward_develop"
+description = "Fast-forward develop to main so branches stay identical"
+
+[[steps]]
+id = "wake_downstream"
+kind = "control"
+needs = ["publish_release"]
+handler = "wake_downstream_prs"
+description = "Wake downstream PRs waiting on this upstream repo release"
+
+[[steps]]
+id = "verify_deploy"
+kind = "control"
+needs = ["publish_release"]
+handler = "verify_deployments"
+description = "Verify Render / GitHub Deployment status reaches success"

@@ -21,6 +21,9 @@ Any task beyond a typo. Not for a pure question (answer it) or a one-line fix wi
 3. Write the plan: context (why), the change (files, functions, data), what is out of scope, the checks that will prove it.
    Name exact paths, existing interfaces, inputs/outputs and independently verifiable slices.
    Resolve uncertainty by reading the repository; ask only for a missing decision that changes behavior.
+   A first feature, a new app or a new package: the plan has a Layout paragraph (the folders it
+   adds, each one's role, what depends on what; `knowledge/policies/repo-organization.md`). A change
+   with screens names them and their navigation (skill `spec`, `## Interface`).
 4. Ask only the questions whose answer changes the plan.
 5. Wait for an explicit yes before editing.
 
@@ -31,7 +34,8 @@ Any task beyond a typo. Not for a pure question (answer it) or a one-line fix wi
 | "I'll plan as I go" | Then the reviewer reverse-engineers the plan from the diff. |
 
 ## Red flags
-A plan with no checks; a plan that adds an abstraction "for later"; editing before the yes.
+A plan with no checks; a plan that adds an abstraction "for later"; editing before the yes; a first
+feature with no layout, so everything lands in one folder.
 
 ## Verification
 - [ ] Every file in the plan was opened and read.

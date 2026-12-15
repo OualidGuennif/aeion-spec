@@ -1,0 +1,14 @@
+# The domains the watch loop may fetch, one bare domain per line (tech-watch/README.md, Sources).
+# The loop reads the web with write access to its package only; a domain outside this list is
+# refused, so a page cannot send it to a server that collects what it reads. Add the documentation
+# domains of the versions your project pins; never a domain anyone can publish pages under.
+eprint.iacr.org
+csrc.nist.gov
+nvlpubs.nist.gov
+cyber.gouv.fr
+datatracker.ietf.org
+www.rfc-editor.org
+docs.python.org
+nodejs.org
+docs.github.com
+code.claude.com

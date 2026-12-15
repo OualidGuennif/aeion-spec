@@ -15,7 +15,9 @@ import re
 import shlex
 import sys
 from pathlib import Path, PurePosixPath
-from secret_names import brace_variants, inside_git, is_secret, named_secrets, secret_under, shell_pattern
+from loop_rules import loop_refusal, read_only_refusal
+from secret_names import (brace_variants, inside_git, is_secret, joined_stores, named_secrets, named_stores,
+                          secret_store, secret_under, shell_pattern)
 
 READERS = {"cat", "less", "more", "head", "tail", "grep", "rg", "awk", "sed", "strings", "base64",
            "xxd", "od", "source", ".", "cp", "scp", "rsync", "jq", "python3", "python", "node", "vim", "nano"}
@@ -101,24 +103,44 @@ def shell_words(text):
 
 
 def mentioned_secrets(tokens, shell_tokens, bases, unquoted_globs):
-    names = {PurePosixPath(t).name for t in tokens if is_secret(PurePosixPath(t).name)}
+    """The secret names a command reaches, and the words that reach them: a refusal that listed every secret
+    name the guard knows, without the word at fault, left a 12-line command to guess."""
+    words = {t for t in tokens if is_secret(PurePosixPath(t).name) or secret_store(t)}
+    names = {secret_store(t) or PurePosixPath(t).name for t in words}
+    # A relative word names a store from the folder it is read in, the command's own or one a cd moves to, a linked
+    # folder by its target: cat config in ~/.kube.
+    for base in bases:
+        for t in tokens:
+            path = os.path.join(os.path.expanduser(base), t)
+            store = secret_store(os.path.abspath(path)) or secret_store(os.path.realpath(path))
+            if store:
+                names.add(store)
+                words.add(t)
+    # A credential store with an ordinary name is reached by its folder and its name, in one word or two.
+    for store, reaching in joined_stores(tokens).items():
+        names.add(store)
+        words |= reaching
     # Only the shell expands braces and globs; a heredoc body fed to a program is text.
     for token, unquoted in zip(shell_tokens, unquoted_globs):
         for word in (b for g in group_variants(token) for b in brace_variants(g)):
             name = PurePosixPath(word).name
-            if is_secret(name):
-                names.add(name)
+            if is_secret(name) or secret_store(word):
+                names.add(secret_store(word) or name)
+                words.add(token)
             elif any(char in word for char in "*?["):
                 # A glob is judged by the secret it names wherever it expands, since a variable, a command
                 # substitution or a cd can hide its directory; and by the files it expands to here. A
                 # quoted pattern ('key.*') is a regex or prose the shell never expands, so only the files.
-                if unquoted:
-                    names |= named_secrets(name)
+                found = (set(named_secrets(name)) | named_stores(word)) if unquoted else set()
                 pattern = shell_pattern(os.path.expanduser(word))
                 for base in bases:
                     matches = glob.glob(pattern, root_dir=None if os.path.isabs(pattern) else base)
-                    names |= {PurePosixPath(m).name for m in matches if is_secret(PurePosixPath(m).name)}
-    return sorted(names)
+                    found |= {PurePosixPath(m).name for m in matches if is_secret(PurePosixPath(m).name)}
+                    found |= {secret_store(os.path.join(base, m)) for m in matches} - {""}
+                if found:
+                    names |= found
+                    words.add(token)
+    return sorted(names), sorted(words)
 
 
 # Environment dumps hold keys. The command is split into simple commands (newlines, ; & | && || and
@@ -394,6 +416,18 @@ def program(words):
     return words
 
 
+def loop_commands(command):
+    """Every simple command the shell would run, a nested script (sh -c, ssh) included, as program sees it."""
+    found = []
+    for words in simple_commands(command):
+        words = program(words)
+        if words and words[0] == "<script>":
+            found += loop_commands(words[1])
+        elif words:
+            found.append(words)
+    return found
+
+
 def prints_environment(words):
     if not words:
         return False
@@ -458,6 +492,85 @@ def docker_inspect_dump(command):
         if fmt is None or INSPECT_DUMP_FORMAT.search(fmt):
             return True
     return False
+
+
+# Credential helpers print the secret they keep, so they are refused like an environment dump, through the same
+# unwrapping (sudo, xargs, env, sh -c, ssh, docker exec): gh auth token, gh auth status -t, gh auth git-credential get,
+# git credential fill, git credential-<helper> get, docker-credential-<helper> get, secret-tool lookup and search,
+# security find-generic-password and find-internet-password with -w or -g, security dump-keychain -d, gcloud's
+# print-access-token, print-identity-token and config-helper, kubectl config view --raw or --flatten.
+SECURITY_FIND = {"find-generic-password": "acCDGjls", "find-internet-password": "acCdDjlpPrst"}
+GCLOUD_PRINTS = {"print-access-token", "print-identity-token", "config-helper"}
+
+
+def sets_letter(args, letters, values=""):
+    """Whether a short option cluster sets one of letters, read letter by letter as gh's and getopt's parsers read it.
+    A letter that takes a value takes the rest of its cluster: -thgithub.com sets t, while -ht and -hgithub.com do
+    not. A boolean letter followed by = takes the rest as its value: -t=true sets t, -t=false and -t=0 do not."""
+    for arg in args:
+        if arg == "--":
+            break
+        if len(arg) < 2 or arg[0] != "-" or arg[1] == "-":
+            continue
+        cluster = arg[1:]
+        for index, letter in enumerate(cluster):
+            if letter in values:
+                break
+            if cluster[index + 1:index + 2] == "=":
+                if letter in letters and cluster[index + 2:].lower() not in ("false", "0", "f"):
+                    return True
+                break
+            if letter in letters:
+                return True
+    return False
+
+
+def turned_on(args, *flags):
+    """Whether a long flag is given, alone or with a true value (--raw, --raw=true, never --raw=false)."""
+    return any(a in flags or (a.partition("=")[0] in flags and a.partition("=")[2].lower() not in ("false", "0", "f"))
+               for a in args)
+
+
+def credential_print(command):
+    """The credential helper a command runs to print the secret it keeps, or None."""
+    for words in simple_commands(command):
+        words = program(words)
+        if words and words[0] == "<script>":
+            found = credential_print(words[1])
+            if found:
+                return found
+            continue
+        if not words:
+            continue
+        name, args = PurePosixPath(words[0]).name, words[1:]
+        operands = [a for a in args if not a.startswith("-")]
+        if name == "gh" and operands[:1] == ["auth"] and (
+                operands[1:2] == ["token"] or (operands[1:2] == ["git-credential"] and "get" in operands)
+                or (operands[1:2] == ["status"] and (turned_on(args, "--show-token") or sets_letter(args, "t", "h")))):
+            return "gh auth " + operands[1]
+        if name == "git":
+            rest = list(args)
+            while rest and rest[0].startswith("-"):
+                if rest.pop(0) in GIT_VALUE_FLAGS and rest:
+                    rest.pop(0)
+            if rest[:1] == ["credential"] and "fill" in rest:
+                return "git credential fill"
+            name, operands = "git-" + rest[0] if rest else name, rest[1:]
+        if name.startswith(("git-credential-", "docker-credential-")) and "get" in operands:
+            return name + " get"
+        if name == "secret-tool" and operands[:1] in (["lookup"], ["search"]):
+            return "secret-tool " + operands[0]
+        if name == "security" and operands and (
+                (operands[0] in SECURITY_FIND and sets_letter(args, "gw", SECURITY_FIND[operands[0]]))
+                or (operands[0] == "dump-keychain" and sets_letter(args, "d"))):
+            return "security " + operands[0]
+        if name == "gcloud" and GCLOUD_PRINTS & set(operands):
+            return "gcloud " + sorted(GCLOUD_PRINTS & set(operands))[0]
+        # kubectl's global options (--context c) come before its command, their values among the operands.
+        if name == "kubectl" and any(operands[i:i + 2] == ["config", "view"] for i in range(len(operands))) \
+                and turned_on(args, "--raw", "--flatten"):
+            return "kubectl config view"
+    return None
 
 
 GIT_VALUE_FLAGS = {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace"}
@@ -612,10 +725,10 @@ def names_git_directory(word, anywhere=False):
 
 
 GIT_CONFIG_REASON = "writing .git/config directly skips the git config checks; use git config."
-SETTINGS_REASON = ("the doc gate and the framework address are the owner's settings in .aeion/settings.json; "
+SETTINGS_REASON = ("the doc gate, profile and framework address are the owner's settings in .aeion/settings.json; "
                    "the owner runs tools/aeion-settings.")
-# The settings tool's subcommands that write; showing the settings stays allowed.
-SETTINGS_WRITES = {"doc-gate", "framework"}
+# The settings tool's subcommands and flags that write; showing settings or skills stays allowed.
+SETTINGS_WRITES = {"doc-gate", "framework", "profile", "--profile"}
 
 
 SETTINGS_FILE = re.compile(r"(^|[^\w.-])\.aeion/settings\.json(?![\w.-])")
@@ -654,7 +767,10 @@ def settings_write(command):
                 return SETTINGS_REASON
             continue
         names = [PurePosixPath(w).name for w in words[:2]]
-        if "aeion-settings" in names and SETTINGS_WRITES & set(words):
+        if "aeion-settings" in names and (
+            SETTINGS_WRITES & set(words)
+            or any(len(w.split("=", 1)[0]) >= 3 and "--profile".startswith(w.split("=", 1)[0]) for w in words)
+        ):
             return SETTINGS_REASON
     return protected_write(command, names_settings, names_settings_directory, SETTINGS_REASON)
 
@@ -905,8 +1021,9 @@ def intake_dump(command, base, changed_directory=False):
         if name not in {"cat", "less", "more"}:
             continue
         paths = [w for w in words[1:] if not w.startswith("-")]
-        # An absolute path names the same file whatever the directory, so only a relative one needs the cwd.
-        if changed_directory and not (paths and all(PurePosixPath(p).is_absolute() for p in paths)):
+        # An absolute path names the same file whatever the directory, so only a relative one needs the cwd; a cat
+        # of its standard input (a heredoc written to a file) names no path, so a cd changes nothing for it.
+        if changed_directory and any(not PurePosixPath(p).is_absolute() for p in paths):
             return f"cannot size {name} after a cd (the path depends on the new directory); use head -n 80 <path>"
         if not paths:
             # Small literal heredocs construct prompt/body text; unknown stdin is not sized.
@@ -961,52 +1078,29 @@ try:
     secret_tokens = without_patterns(secret_tokens, patterns, TOKEN_SPLIT)[0]
     shell_tokens, unquoted_globs = without_patterns(shell_tokens, patterns, SHELL_SPLIT, unquoted_globs)
     bases = directories(command, workdir if isinstance(workdir, str) else ".")
-    secrets = mentioned_secrets(secret_tokens, shell_tokens, bases, unquoted_globs)
+    secrets, culprits = mentioned_secrets(secret_tokens, shell_tokens, bases, unquoted_globs)
 except (OSError, ValueError, RecursionError):
     deny("the files a glob names could not be verified; name the files explicitly.")
 
+# Loops read text they did not write; loop_rules.py bounds what that text could make them run.
+loop_dir = event["tool_input"].get("workdir", event["tool_input"].get("cwd", event.get("cwd", ".")))
+loop_dir = Path(loop_dir if isinstance(loop_dir, str) else ".")
 if os.environ.get("AEION_LOOP_READ_ONLY") == "1":
-    fixed = {"git log -5 --oneline", "git diff --stat", "git diff --check", "git status --short",
-             "tools/knowledge/knowledge-check", "tools/knowledge/doc-links", "tools/repo-health/repo-health"}
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        deny("the read-only loop command could not be parsed.")
-    forge = (len(words) >= 3 and words[0] == "gh" and ((words[1] == "issue" and words[2] in {"list", "view", "create", "comment"})
-             or (words[1] == "pr" and words[2] in {"list", "view", "checks", "diff", "comment"})
-             or words[1:3] == ["run", "list"]))
-    doc_for = (len(words) == 3 and words[:2] == ["tools/knowledge/doc-links", "--for"]
-               and re.fullmatch(r"[\w.-]+(/[\w.-]+)*", words[2]) and ".." not in words[2].split("/"))
-    production = os.environ.get("AEION_PROD_READ_COMMAND")
-    if command.strip() not in fixed and not (forge or doc_for or production and command.strip() == production):
-        deny("this loop permits fixed read-only checks and finding/review comments only.")
-    if any(char in command for char in ";|&<>`$\n"):
-        deny(f"read-only loops do not accept shell composition; write finding text to {LOOP_BODIES}<name>.md.")
-    # A body file is published: only the loop's own scratch files, never an arbitrary local file.
-    if forge:
-        # --jq/-q run gojq (env prints the environment), --template/-t a Go template, --repo/-R another
-        # repository; on create, -t is the title.
-        short = "qR" + ("t" if words[2] in {"list", "view", "checks"} else "")
-        for word in words[3:]:
-            if word.split("=", 1)[0] in ("--jq", "--template", "--repo") or re.fullmatch(rf"-[^-]*[{short}].*", word):
-                deny("read-only loops print issues and pull requests as gh formats them, for this repository only.")
-        workdir = Path(event["tool_input"].get("workdir", event["tool_input"].get("cwd", event.get("cwd", "."))))
-        for i, word in enumerate(words):
-            if word == "--recover" or word.startswith("--recover="):
-                deny("read-only loops do not recover input from local files.")
-            if re.fullmatch(r"-[^-]*F.*", word) and word != "-F":
-                deny(f"read-only loops pass a body file as a separate word: -F {LOOP_BODIES}<name>.md.")
-            if word in ("-F", "--body-file") or word.startswith("--body-file="):
-                body = word.split("=", 1)[1] if "=" in word else (words[i + 1] if i + 1 < len(words) else "")
-                if not re.fullmatch(re.escape(LOOP_BODIES) + r"[\w.-]+", body) or ".." in body \
-                        or (workdir / body).is_symlink() or (workdir / LOOP_BODIES).is_symlink():
-                    deny(f"read-only loops publish only body files under {LOOP_BODIES}.")
+    reason = read_only_refusal(command, loop_dir, os.environ.get("AEION_PROD_READ_COMMAND"))
+    if reason:
+        deny(reason)
+if os.environ.get("AEION_LOOP"):
+    reason = refuses(lambda text: loop_refusal(loop_commands(text), os.environ["AEION_LOOP"], loop_dir), command)
+    if reason:
+        deny(reason if isinstance(reason, str) else "the loop command is nested too deeply to verify.")
 
 # Secret files: reading one is refused; any other mention is a human's call.
 if secrets:
     if READERS & set(tokens):
-        deny(f"it reads a secret file ({', '.join(secrets)}). Secrets are never read or printed "
-             "(to find where a name is mentioned, make it the search pattern: grep -rn <name> <folder>).")
+        named = ", ".join(f"`{word}`" for word in culprits)
+        deny(f"it reads a secret file: {named} can name {', '.join(secrets)}. Secrets are never read or printed "
+             "(to find where a name is mentioned, make it the search pattern: grep -rn <name> <folder>; to size or "
+             "list hidden folders, name them instead of a glob).")
     ask(f"The command mentions a secret file ({', '.join(secrets)}).")
 
 # A recursive search reads every file under its folders, hidden and gitignored ones too.
@@ -1022,7 +1116,12 @@ if recursive:
 # Environment dumps hold keys.
 if "printenv" in tokens or refuses(env_dump, command):
     deny("it prints an environment, which holds keys (to search for such a word, put it in a pattern file "
-         "for grep -f; for prose, write it to a file).")
+         "for grep -f; for code or prose that mentions it, write the file with the Write or Edit tool, not a "
+         "shell heredoc).")
+credential = refuses(credential_print, command)
+if credential:
+    deny(f"{credential if isinstance(credential, str) else 'the command'} prints a stored credential, and secrets "
+         "are never read or printed; gh, git, docker, gcloud and kubectl use their stored login themselves.")
 if refuses(docker_inspect_dump, command):
     deny("docker inspect without a narrow --format shows the container's environment.")
 if refuses(compose_config, command):

@@ -8,13 +8,17 @@ description over 250 characters; a `review_after` that is not a real YYYY-MM-DD 
 `verified` entries or one over 300 characters; a body over 600 lines; a broken relative Markdown link; a stable concept missing from its folder index;
 a Component without the eight spec sections; AGENTS.md over 120 lines; CLAUDE.md that is neither a
 link to AGENTS.md nor `@AGENTS.md`; work/current.md over 150 lines or an entry over 10 lines or
-without its five fields. Spec: knowledge/policies/specs-first.md
+without its five fields. Warns, and never fails, on a Component that lists interface files in its
+`sources` without a `## Interface` section. Spec: knowledge/policies/specs-first.md
 """
 import argparse
 import re
 import sys
 from datetime import date
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".claude/hooks"))
+from project_files import INTERFACE_SUFFIXES  # noqa: E402 - the one list of files that draw a screen.
 
 FM_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -30,7 +34,7 @@ def field(block, key):
     return m.group(1).strip() if m else ""
 
 
-def check_concept(path, root, problems):
+def check_concept(path, root, problems, warnings):
     rel = path.relative_to(root).as_posix()
     text = path.read_text(encoding="utf-8")
     m = FM_RE.match(text)
@@ -59,9 +63,16 @@ def check_concept(path, root, problems):
         problems.append(f"{rel}: {len(whats)} verified entries (max 3); drop the oldest")
     problems += [f"{rel}: a verified 'what' over 300 characters" for w in whats if len(w) > 300]
     if body.count("\n") > 600:
-        problems.append(f"{rel}: body over 600 lines; split it along its headings")
+        problems.append(f"{rel}: body over 600 lines by {body.count(chr(10)) - 600}; split it along its headings")
     if field(block, "type") == "Component" and path.name != "_template.md":
         problems += [f"{rel}: Component lacks '{s}'" for s in SPEC_SECTIONS if s not in body]
+        # A component that draws screens says how they are reached and left; advice, so no project is blocked.
+        resources = re.findall(r'^\s+(?:- )?resource:\s*"?([^\n"]+?)"?\s*$', block, re.MULTILINE)
+        # A web page cited as a source ends in .html too and draws no screen of this project.
+        screens = [r for r in resources if "://" not in r and r.endswith(INTERFACE_SUFFIXES)]
+        if "## Interface" not in body and screens:
+            warnings.append(f"{rel}: lists interface files in sources without '## Interface' "
+                            "(screens, navigation, states; knowledge/policies/specs-first.md)")
     return field(block, "status")
 
 
@@ -79,7 +90,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     root = Path(parser.parse_args(argv).root).resolve()
-    problems = []
+    problems, warnings = [], []
 
     # Every concept, and the index of its folder.
     kb = root / "knowledge"
@@ -87,7 +98,7 @@ def main(argv):
         check_links(path, root, problems)
         if path.name == "index.md":
             continue
-        status = check_concept(path, root, problems)
+        status = check_concept(path, root, problems, warnings)
         index = path.parent / "index.md"
         if status == "stable" and index.exists() and path.name not in index.read_text(encoding="utf-8"):
             problems.append(f"{path.relative_to(root).as_posix()}: stable but missing from {index.relative_to(root).as_posix()}")
@@ -124,6 +135,8 @@ def main(argv):
             problems.append("work/current.md: an entry is '## <title> — <STATUS>' then the lines "
                             + " / ".join(WORK_FIELDS) + " (Next names who: agent or owner)")
 
+    for w in warnings:
+        print(f"WARN {w}")
     for p in problems:
         print(f"FAIL {p}")
     print(f"RESULT: {'FAIL' if problems else 'PASS'} ({len(problems)} problem(s))")

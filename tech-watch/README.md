@@ -23,7 +23,9 @@ covers an issue. Never copy an older finding, test result or production state in
 
 - **Sources, newest first:** official docs, release notes and security advisories **for the
   versions this project pins**; papers and preprints; credible practitioners. Open the original
-  behind every post or summary.
+  behind every post or summary. The watch loop fetches only the domains listed in
+  [`fetch-domains.txt`](fetch-domains.txt); add your pinned dependencies' documentation domains
+  there, never a domain where anyone can publish a page.
 - **Record** for each source: the query, the retrieval date, its publication or version date, its
   kind (documented capability, reported benchmark, locally observed result, unresolved hypothesis)
   and how deeply you read it.
@@ -44,7 +46,9 @@ covers an issue. Never copy an older finding, test result or production state in
 - Tasks already in `work/current.md` are pointed to, never duplicated.
 - Each recommendation separates observation, confirmed cause, hypothesis and proposed fix.
 - Supporting files stay in the package; every link resolves; nothing outside the package names it.
-- Open one pull request with the package.
+- Open one pull request with the package. The watch loop writes the package and its description
+  (`.aeion/loop-bodies/watch-pr.md`) only; the orchestrator commits, pushes and opens the pull
+  request, and publishes nothing when a file outside `tech-watch/pending/` changed.
 
 ## 5. Process and close a package
 
@@ -57,3 +61,16 @@ covers an issue. Never copy an older finding, test result or production state in
    adding one.
 4. When every item is terminal, delete the whole package folder in the closing commit. Git is the
    archive; there is no `done/` folder.
+
+## Standing topics
+
+Every watch covers these, whatever else it looks at.
+
+- **Cryptography.** Follow SHA-2, RSA, the elliptic curves (Ed25519, P-256) and post-quantum
+  (ML-KEM, FIPS 203; ML-DSA, FIPS 204) against the choices in
+  [the crypto policy](../knowledge/policies/crypto.md). Read primary sources only: IACR ePrint
+  (`eprint.iacr.org`), NIST CSRC (FIPS, SP 800-131A transitions) and ANSSI (`cyber.gouv.fr`).
+  Adopt a change only on an attack against the full algorithm or an official recommendation
+  (NIST, ANSSI, IETF/CFRG); a reduced-step result, a blog post or a vendor note without its primary
+  source is recorded as *retain*. An adopted change is one package that names the algorithm, the
+  stored values that carry its label and the migration steps of that policy.

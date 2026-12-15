@@ -8,7 +8,7 @@ description: Updates a knowledge concept after a change - the doc that owns the 
 Format: `knowledge/policies/specs-first.md` and `tools/knowledge/knowledge-check`.
 
 1. Find the doc that owns the fact (`knowledge/index.md`, then the folder index). Change it there; link from elsewhere, never copy.
-2. Write it in the body, in the section it belongs to; a Component keeps its eight sections.
+2. Write it in the body, in the section it belongs to; a Component keeps its eight sections, and `## Interface` when it has screens.
 3. Frontmatter: `generated.by` and `generated.at`; a `verified` entry only for a check you ran (at most three, 300 characters each; drop the oldest); `description` at most 250 characters.
 4. Links: list the files the doc describes in `sources`; give each a `Spec: knowledge/<doc>.md` header line.
 5. A new doc goes in its folder's `index.md`.

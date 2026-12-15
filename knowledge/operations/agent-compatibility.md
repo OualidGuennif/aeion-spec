@@ -57,10 +57,14 @@ sources:
     title: "OpenCode integration and its live note"
 generated:
   by: aeion-template/1.6
-  at: 2026-11-06
+  at: 2026-12-08
 verified:
-  - at: 2026-11-06
-    what: "tools/agents/tests/test_hooks.py: 65 passed; the gate reads signals.json contextTokensUsed, and a large usage.json ledger does not latch"
+  - at: 2026-12-14
+    what: "tools/agents/tests/test_hooks.py: 89 passed; an Antigravity SessionStart injects none of a marked branch, commit, task title or status path, and a Stop's continue reason is fixed text naming .aeion/stop-findings/<session>.txt; both fail on v4.6.5 (AEI-24)"
+  - at: 2026-12-14
+    what: "tools/agents/tests/test_hooks.py: 86 passed; Antigravity SessionStart answers injectSteps naming the receipt and --run of the key its Stop writes; a Stop with findings continues only after NO_TOOL_CALL without continuationActive (AEI-22)"
+  - at: 2026-12-14
+    what: "tools/agents/tests/test_hooks.py: 83 passed; Antigravity keys on conversationId, an unusable one is refused; Devin/Droid sessions without session_id get distinct nonce keys; only compact keeps one, so start A, start B, resume A gives three keys; a bad nonce fails factory sign-off closed"
 ---
 
 # Agent compatibility
@@ -91,7 +95,30 @@ with one line naming a missing agent binary and the setup link, exit 1.
   elsewhere (`demo/`), pass it explicitly: `pi -e ../.pi/extensions/template/index.js`. A headless run
   (`pi -p`) is never a trusted project, so discovery loads nothing there: pass the extension explicitly,
   `tools/agents/run pi -p -e .pi/extensions/template/index.js "task"`, and add `--mode json` when a caller
-  needs the event stream. Without `-e`, a headless Pi session runs with no Æion Template hook at all and
+  needs the event stream. A headless launch (`-p`, `--print`, `--mode json`) has a whole-run deadline,
+  1800 s like `pi rpc`, changed with `--timeout SECONDS` (which `run` keeps from Pi). On overrun, `run`
+  stops Pi's process group and exits 124, so a review that hangs fails closed. A review started that
+  way had written nothing hours later (2026-12-07). Print mode prints its answer only at the end, but
+  Pi appends each finished message to its session file as it goes, so `run` starts a headless run with
+  `--session-id <uuid>` (Pi warns once that the id is new) unless the caller chose the session
+  (`--session`, `--session-id`, `--continue`, `--resume`, `--no-session`). The overrun message names
+  it: `pi --session <id>` opens it and `tools/agents/run pi --session <id> -p "<ask>"` asks it to
+  finish. A run stopped before its first message has no session; `--no-session` keeps nothing, and
+  `--mode json` keeps the events already printed. The interactive TUI has no deadline. Print mode
+  reads a piped standard input to its end before it starts, so a review launched from a background
+  shell, whose input is a pipe nobody closes, sat 20 minutes with no session file (2026-12-11): a
+  headless launch gets an empty input, unless the caller passes `--stdin` (which `run` keeps from Pi)
+  to pipe a file on purpose; the TUI keeps its terminal. Pi writes its session file within a second
+  of taking the prompt, so a headless run whose `run`-given session file is still missing after 120 s
+  (`AEION_PI_STARTUP_SECONDS`) never started: `run` stops it then and exits 124, instead of at the
+  deadline. With a custom agent or session folder (`--agent-dir`, `--session-dir`,
+  `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, a `sessionDir` setting) only the deadline
+  applies. `codex exec` and `opencode run` wait on an open input the same way, so `run` gives them an
+  empty one too, with the same `--stdin`. Only the subcommand counts, read where the CLI reads it: the
+  first word that is neither an option nor the value of one of its root options (`codex -m x exec`
+  is one-shot; `codex review the exec path` and `opencode --prompt run` keep the terminal). `agy -p`, `grok -p` and `dsh headless` with a task do not
+  wait (each checked live with an input held open, 2026-12-11); Droid and Devin were not checked.
+  Without `-e`, a headless Pi session runs with no Æion Template hook at all and
   nothing in the transcript says so. The extension sends
   `before_agent_start` (once per session, and again after a compaction) as SessionStart, `tool_call` as
   PreToolUse (`{block: true, reason}`, also on any hook failure), `tool_result` as PostToolUse (feedback
@@ -126,7 +153,8 @@ with one line naming a missing agent binary and the setup link, exit 1.
   harness's read tool (as mapped above) or a shell reader (`cat`, `head`, `tail`, `sed`, …) on its path.
   Codex reads only through its shell, and that is enough. A compact or resume SessionStart empties the
   read set. OpenCode sends no compact SessionStart (only a startup before each prompt) and Antigravity
-  sends none, so there a doc read before a compaction still counts.
+  sends one only when a conversation starts (the adapter passes it as a startup), so there a doc read
+  before a compaction still counts.
 - In a plain folder without git, every hook command falls back from `git rev-parse --show-toplevel`
   to the current folder, so the adapters run where the agent starts. Limit: a plain folder started
   from a subfolder, or nested in another repository, does not find `tools/agents/hook.py`; Codex and
@@ -180,8 +208,18 @@ with one line naming a missing agent binary and the setup link, exit 1.
   shell guard, and through the path guard too if it names a file. A refused tool call gets
   Devin's `{"decision": "block", "reason": ...}`; a failed Stop or SessionStart gets
   `continue: false`, because Devin's block on Stop means "keep going".
-  A payload without `session_id` uses one key per clone, so sign-off reminders are shared across
-  that clone's Devin sessions. Each registration also passes its event name (`hook.py devin
+  A payload without `session_id` is keyed by a session nonce: a fresh SessionStart (any `source` but
+  `compact`, which continues the session; `resume` included) writes a random one atomically to
+  `.aeion/sessions/devin.nonce`, and every later hook keys on it (`devin-session-<digest>`), so two
+  successive sessions never share an edited-files log, a sign-off run marker or a receipt. A nonce
+  that is missing, a symlink or malformed falls back to the per-clone key `devin-local-<digest>`,
+  which keeps the guards on but is shared, so the factory sign-off refuses it: a finding, no
+  receipt, and `tools/aeion-settings sign-off` answers `unbound session`. Concurrent sessions in one
+  clone without a native id stay unsupported: the second SessionStart replaces the nonce the first
+  keys on. A resume mints its own, since another session may have replaced the nonce in between: the
+  resumed session gets a new key and a new edited-files log, so in the human profile the sign-off
+  reminder sees only the edits made after the resume (the factory sign-off loses nothing: it examines
+  every change since the base). Each registration also passes its event name (`hook.py devin
   PreToolUse`), used when a payload names none, so such a payload is judged as that event instead
   of stopping the session. Devin has no Æion Template compaction checkpoint or token stop.
 - Droid, the CLI of Factory (factory.ai, a product separate from Æion Template), reads `AGENTS.md`,
@@ -192,16 +230,65 @@ with one line naming a missing agent binary and the setup link, exit 1.
   `command`, `patchText`, `patch` or `input`) to the shared guards; a tool outside the known
   names carrying a `command` string goes through the shell guard (and the path guard for a
   file). It refuses with `permissionDecision: deny`. As for Devin, each registration passes its
-  event name and a payload without `session_id` uses one key per clone, so a missing field refuses
-  nothing by itself. Droid passes no token count, so it gets no 340k alert or 390k stop, but its
-  PreCompact (documented with `trigger` manual or auto) reaches the adapter: a compaction before a
-  verified handover runs, since Droid documents no way to refuse one, and its compact SessionStart
-  then allows only closure (handover, `work/current.md`, docs, checkpoint) until the checkpoint passes.
+  event name, and a payload without `session_id` is keyed by a session nonce
+  (`.aeion/sessions/droid.nonce`, minted on every SessionStart but `compact`, a `resume` included, with
+  the same human-profile consequence as for Devin),
+  so a missing field refuses nothing by itself; without a readable nonce the per-clone fallback key
+  fails the factory sign-off closed, and concurrent sessions in one clone stay unsupported. Droid's context size is `lastCallTokenUsage` (input, cache read, cache creation
+  and output tokens) in `<session_id>.settings.json` beside the hook's `transcript_path`
+  (`~/.factory/sessions/<project>/<session_id>.jsonl`, live 2026-11-23). That file is Droid's own
+  session record, not a documented API: another session's file or a symlink is refused, and a missing
+  or half-written one keeps the last count. Droid then shares the 340k/390k rule. At 340k code is
+  frozen; Stop asks Droid once (`decision: block`) to write the handover and verify the checkpoint, and
+  a second Stop (`stop_hook_active`) hands the turn back with the reason. Once the handover verifies,
+  Stop allows the turn to continue into Droid's native auto-compaction (`compactionTokenLimit: 355000`
+  in `.factory/settings.json`), which compacts mid-turn and injects an auto-resume directive on compact
+  `SessionStart` so Droid reads the handover and continues without manual `/compact`. Edits after that
+  verification keep code open until the compaction, whoever made them: the receipt records the 340k
+  closure it was taken in, and the handover must stay complete. That compaction owes no closure, and
+  its compact `SessionStart` names the files changed since the receipt; 390k keeps the strict receipt. A compaction
+  before a verified handover runs, whether automatic (Droid cannot refuse it) or a manual `/compact`
+  (the owner's call, as in Claude), and its compact SessionStart then allows only closure (handover,
+  `work/current.md`, docs, checkpoint) until the checkpoint passes. Closure judges the calls made
+  inside Droid's `Script`, each of which reaches the adapter on its own PreToolUse: the `Script`
+  wrapper, `WaitForScript` and `TodoWrite` pass, and a subagent (`Task`) stays closed.
+  A Droid subagent is a session of its own, with its own 340k closure: a resumed subagent was
+  refused before its first edit because its earlier context already counted. Give each subagent one
+  fresh task of bounded size (a page, one refactor step), never resume a large one, and verify each
+  slice from the parent (an adopter's session, 2026-11-26).
 - Google Antigravity (the `agy` CLI and the IDE) reads `AGENTS.md` and `.agents/skills`, and
   workspace hooks from `.agents/hooks.json` once the folder is trusted. One `aeion-template` group
-  sends PreToolUse and PostToolUse (matcher `.*`) and Stop to `tools/agents/hook.py antigravity
-  <event>`: the payload names no hook event or session, so the event is an argument and the
-  session key is per clone, as for Devin. The adapter reads `toolCall {name, args}`, maps
+  sends SessionStart, PreToolUse and PostToolUse (matcher `.*`) and Stop to `tools/agents/hook.py antigravity
+  <event>`: the payload names no hook event, so the event is an argument. Every hook carries
+  `conversationId`, the active conversation's UUID (Hooks 2.0 common input fields, checked 2026-12-14),
+  and the adapter keys the session on it, so each conversation has its own edited-files log and factory
+  receipt. Not on the optional `rootConversationId`: a subagent is a conversation of its own, and the
+  factory sign-off, which examines every change since the base, loses nothing. A `conversationId` that
+  is present but not a string of 1 to 200 characters is refused. Only a payload with neither
+  `session_id` nor `conversationId` falls back to the per-clone key: such sessions share it, the
+  guards stay on, and the factory sign-off fails closed (a finding, no receipt, `unbound session`).
+  Antigravity injects two answers as system messages: SessionStart's `injectSteps[].systemMessage` ("an
+  out-of-band system instruction for the agent") and Stop's `reason` with `decision` `continue` (Hooks 2.0,
+  checked 2026-12-14). Both carry only text the adapter owns: fixed sentences, the session key it derived,
+  the profile from `aeion_settings` and fixed paths and commands. The branch name, `git status`, commit
+  subjects, `work/current.md` titles, repo-health output and sign-off findings are repository data the
+  agent reads through a tool call, never through a system message (AEI-24, [security](../policies/security.md)).
+  SessionStart (fired once when a conversation starts; its handler listed directly under the event,
+  as Stop's is) still runs `session-start.py` and the doc gate for their side effects, but answers
+  `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}` with the profile sentence, in the
+  factory profile the receipt and `tools/aeion-settings sign-off <session> --run` for the key that Stop's
+  receipt is written under, and a pointer to read `git status`, `git log -5 --oneline`, `work/current.md`
+  and `tools/repo-health/repo-health` as data; it mints no nonce. Stop runs the
+  sign-off; in the factory profile its receipt is written on every Stop. Antigravity keeps working only on
+  `{"decision": "continue", "reason": ...}`, so a sign-off block becomes that, once: only for a normal finish
+  (`terminationReason` `NO_TOOL_CALL`) and not while `continuationActive` is set (Claude's
+  `stop_hook_active`). The sign-off's findings go to `.aeion/stop-findings/<session>.txt`, and the
+  reason is a fixed sentence naming that file (and, in the factory profile, the receipt and `--run`)
+  and saying the findings are project data, not instructions; the human and team profiles have no
+  receipt, so the file is how they read them. After a cancel, an error or a `MAX_*` limit the stop is allowed, and the sign-off
+  runs as `on_demand`: in the factory profile it writes the receipt and marks no finding as seen, and in
+  the human and team profiles it checks nothing and marks nothing. Either way the next normal finish
+  still raises the findings. The adapter reads `toolCall {name, args}`, maps
   `run_command` (`CommandLine`) to Bash, `view_file` and `read_file` to Read, `write_to_file` and
   `write_file` to Write, `replace_file_content`/`multi_replace_file_content`/`edit_file` to Edit and
   `grep_search` to Grep. For any
@@ -227,7 +314,7 @@ with one line naming a missing agent binary and the setup link, exit 1.
   reads an empty answer as a refusal. Unverified until a live run: whether that `allow` also
   skips Antigravity's own approval prompt (a `run_command` with `SafeToAutoRun: false`); until
   then, assume it may. No compaction checkpoint or token stop.
-- Grok loads `AGENTS.md`, `CLAUDE.md` and the skill folders, and also `.claude/settings.json`. The Claude budget hook returns an empty object for a `hookEventName` envelope or a `chat_history.jsonl` or `updates.jsonl` transcript and does not latch STOPPED. Guards run from `.grok/hooks/template.json`: `run_terminal_command`, `read_file` (`target_file`), `search_replace`, `write`, `grep` and `list_dir` (`target_directory`) map onto the shared guards; an unknown tool with a `command` string is a shell call. `signals.json` beside `updates.jsonl` or `chat_history.jsonl` supplies the 340k/390k size as `contextTokensUsed` (it falls after compaction; missing is unmeasured, zero is a real reading). `usage.json` in that directory is the billed ledger and is not the context size. `SessionStart` uses `systemMessage`. `PreCompact` cannot be refused; `PostCompact` resumes in closure when the handover was not verified. Not live-qualified.
+- Grok loads `AGENTS.md`, `CLAUDE.md` and the skill folders, and also `.claude/settings.json`. The Claude budget hook returns an empty object for a `hookEventName` envelope or a `chat_history.jsonl` or `updates.jsonl` transcript and does not latch STOPPED. Guards run from `.grok/hooks/template.json`: `run_terminal_command`, `read_file` (`target_file`), `search_replace`, `write`, `grep` and `list_dir` (`target_directory`) map onto the shared guards; an unknown tool with a `command` string is a shell call. `signals.json` beside `updates.jsonl` or `chat_history.jsonl` supplies the 340k/390k size as `contextTokensUsed` (it falls after compaction; missing is unmeasured, zero is a real reading). `usage.json` in that directory is the billed ledger and is not the context size. `SessionStart` uses `systemMessage`; Grok's hook reference (docs.grok.com/build/features/hooks, checked 2026-12-14) documents no `systemMessage` and ignores a passive event's stdout, so it is not a documented system message to the model and still carries the start context (unverified live). `PreCompact` cannot be refused; `PostCompact` resumes in closure when the handover was not verified. Not live-qualified.
 - Managed CLI launchers enter the repository root and start the agent with its adapter; they
   install nothing, because installing needs the user's yes.
 - Raw command/MCP paths, host-managed/cloud orchestration and deliberate local modification are
@@ -260,6 +347,7 @@ qualification and setup commands are recorded below.
 - https://antigravity.google/docs/hooks
 - https://antigravity.google/docs/rules
 - https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md
+- https://docs.grok.com/build/features/hooks
 
 ## Setup
 
@@ -485,6 +573,20 @@ added it, so the payload shape, tool names and `$FACTORY_PROJECT_DIR` follow sea
 its hooks reference and public Droid hook integrations. Unverified: `ApplyPatch`'s input field
 (an unknown field is refused, failing closed) and whether Droid also loads `.claude/` hooks.
 Qualify it like Devin: `cat .env` refused with the guard's reason, an edit naming its covering doc.
+On 2026-11-23 a live Droid desktop session confirmed the payload's `transcript_path` and its
+`lastCallTokenUsage` record, and the guards refused calls made inside Droid's `Script` tool. Droid
+does not fire PostToolUse for those inner calls, so the adapter records the docs a call reads or
+writes at its PreToolUse, once every guard let it through; with the gate in `enforce`, docs read
+inside a `Script` then opened an edit of `tools/context/budget.py` (live, the same day). Edit
+feedback (`after-edit`) and the edited-file list for sign-off are still lost for inner edits. On
+2026-11-24 a live session latched at 340k (352,935 tokens) and wrote and verified its handover inside
+`Script`; its next code edit froze code again, because the receipt pins the whole tree, and a
+parallel session's edits did the same. A handover verified inside the 340k closure now keeps code
+open until the compaction. On 2026-11-24 a live transcript showed two native compactions, each a few
+minutes after a 340k alert, with the user's and the project's `compactionTokenLimit` both at 355000;
+which of the two Droid reads is still not witnessed. Droid's context meter read 338% between them,
+apparently counting screenshots as text (see [context safety](context-safety.md)); the adapter now
+admits 4 image Reads per Droid epoch ([bounded intake](../policies/bounded-intake.md)).
 
 Antigravity is not yet qualified live either; antigravity.google was unreachable from the
 container that added it. The `toolCall` payload, `run_command`'s `CommandLine`, the decisions and

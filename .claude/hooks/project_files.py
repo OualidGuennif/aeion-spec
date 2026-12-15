@@ -14,6 +14,8 @@ SKIPPED = {".git", ".aeion", "node_modules", ".venv", "venv", "__pycache__", ".m
 TOP_SKIPPED = {"vendor", "dist", "build", "target", "out", "coverage", "htmlcov", "env", ".next", ".cache", ".gradle"}
 # Files the desktop rewrites on its own: listed, they would change the project between two reads.
 SKIPPED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+# Files that draw a screen: knowledge-check and the Stop sign-off share this one list.
+INTERFACE_SUFFIXES = (".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html")
 
 
 def git_active(root):

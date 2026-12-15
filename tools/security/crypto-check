@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Weak or compatibility-only cryptography in the lines a change adds.
+
+    tools/security/crypto-check --diff BASE              the lines added since BASE (BASE...HEAD)
+    tools/security/crypto-check --diff BASE --worktree   also uncommitted changes and untracked files
+
+C1: an algorithm the policy forbids. C2: one it keeps for compatibility only, in a file that no ADR in
+knowledge/decisions/ covers (the ADR lists the file, or a folder holding it, in its sources and names the
+algorithm). A line carrying `crypto-check: <why>` declares a non-security use. Markdown and dependency
+lockfiles are not read. Spec: knowledge/policies/crypto.md
+"""
+import argparse
+import codecs
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+# The template's own tools, also when --root points the check at another repository.
+TOOLS = ROOT
+# These lines name the algorithms they look for, so each carries the waiver it documents.
+# A name glued after `hmac` or `with` is still the algorithm, as Java spells them.
+EDGE = r"(?:(?<![a-z0-9])|(?<=hmac)|(?<=with))"
+DIGEST = "SHA-256 for a token digest, HMAC-SHA-256 for a MAC"
+# The unset algorithm, given to a key or an allowlist named like one (alg, ALLOWED_ALGS, allowedAlgorithms, Go's
+# ValidMethods), or a subscript (`header["alg"]`), by `:`, `=`, Go's `:=`, PHP's and Ruby's `=>` or a call: quoted in JSON and code,
+# anywhere in a list, tuple, set or Go slice; bare in YAML; or a library's constant. A comparison (`==`, `!=`)
+# rejects it and passes. An allowlist spread over several lines is beyond one line's pattern: security-scan
+# reviews it.
+KEY = r"(?i:\w*(?:algs?|algorithms?|validmethods))\b[\"']?\]?\s*"
+QUOTED_NONE = KEY + r"(?::=|=>|[:=(])\s*(?:(?:\[\])?\w*[\[({][^\])}\n]*?)?[\"'](?i:none)[\"']"  # crypto-check: the pattern itself
+BARE_NONE = KEY + r":\s*(?:\[[^\]\n]*?)?\bnone\b|JWSAlgorithm\.NONE\b|SigningMethodNone\b|\bAlgorithm\.none\("  # crypto-check: the pattern itself
+FORBIDDEN = (
+    ("MD5", re.compile(EDGE + r"md[-_]?5(?![0-9])", re.I), f"{DIGEST}, argon2id for a password"),  # crypto-check: the pattern itself
+    ("SHA-1", re.compile(EDGE + r"sha[-_]?1(?![0-9])", re.I), f"{DIGEST}, Ed25519 or ES256 to sign"),  # crypto-check: the pattern itself
+    ("alg: none", re.compile(f"{QUOTED_NONE}|{BARE_NONE}"), "a pinned algorithm per key (RFC 8725)"),  # crypto-check: the pattern itself
+)
+# The JOSE names, also as Go's golang-jwt spells them (a SigningMethod prefix), Auth0 java-jwt's (an RSA prefix),
+# Java's and Node's signature names, and the signature paddings as WebCrypto, Python's cryptography, PyCryptodome,
+# Go's crypto/rsa, Java's JCA and Node's crypto name them. OAEP is encryption, which this policy does not cover.
+RSA = r"(?:(?<![A-Za-z0-9])|(?<=SigningMethod))[RP]S(?:256|384|512)(?![0-9])|(?<![A-Za-z0-9])RSA(?:256|384|512)(?![0-9])"  # crypto-check: the pattern itself
+PADDING = (r"|SHA(?:256|384|512)withRSA|RSA-SHA(?:256|384|512)|RSA-PSS|RSASSA-P(?:KCS1|SS)|PKCS1v15|pkcs1_15"  # crypto-check: the pattern itself
+           r"|padding\.PSS(?=\()|\b(?:Sign|Verify)PSS\b|RSA_PKCS1(?:_PSS)?_PADDING")  # crypto-check: the pattern itself
+COMPATIBLE = (
+    re.compile(RSA + PADDING),
+    re.compile(r"(?<![a-z0-9])(?:bcrypt|scrypt)|pbkdf2", re.I),  # crypto-check: the pattern itself
+)
+WAIVER = re.compile(r"crypto-check:\s*\S")
+DOCS = {".md", ".mdx", ".markdown"}
+# Written by the package manager, not by hand: OSV-Scanner in CI judges dependencies.
+LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+             "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "go.sum", "Gemfile.lock", "composer.lock"}
+UNTRACKED_LIMIT = 1 << 20
+
+
+def links():
+    """doc-links, for the one reading of a doc's `sources` that the link checks use too."""
+    path = TOOLS / "tools/knowledge/doc-links"
+    loader = SourceFileLoader("doc_links", str(path))
+    module = module_from_spec(spec_from_loader("doc_links", loader))
+    loader.exec_module(module)
+    module.ROOT = ROOT
+    return module
+
+
+def git(*args):
+    # Bytes, not text mode: universal newlines would turn a `\r` inside an added line into a line break, and the
+    # part after it, with no leading `+`, would go unread.
+    result = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=False)
+    if result.returncode:
+        sys.exit(f"FAIL git {args[0]} failed (exit {result.returncode}): {result.stderr.decode(errors='replace')[:200]}")
+    return result.stdout.decode("utf-8", errors="surrogateescape")
+
+
+def read(path, doc_links):
+    """Whether this file is code the check reads: not a doc, a lockfile or a secret it must never open."""
+    name = Path(path).name
+    return Path(path).suffix.lower() not in DOCS and name not in LOCKFILES and not doc_links.is_secret(name)
+
+
+def header_path(field):
+    """The path of a `+++ ` header: git ends it with a tab when the path holds a space, and quotes it, with C
+    escapes, when it holds a quote, a backslash or a control character."""
+    field = field[:-1] if field.endswith("\t") else field
+    if len(field) > 1 and field[0] == field[-1] == '"':
+        raw = codecs.escape_decode(field[1:-1].encode("utf-8", errors="surrogateescape"))[0]
+        field = raw.decode("utf-8", errors="surrogateescape")
+    return field
+
+
+def added_lines(base, worktree, doc_links):
+    """(path, line number, text) for each line the change adds."""
+    diffs = [git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/",
+                 "--dst-prefix=b/", f"{base}...HEAD")]
+    if worktree:
+        diffs.append(git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff",
+                         "--src-prefix=a/", "--dst-prefix=b/", "HEAD"))
+    for diff in diffs:
+        # A `+++` line is a header only before the file's first hunk: an added line that starts with `++` is code.
+        # Git ends lines with `\n` only; splitlines() would also break at `\f`, `\v` or `\u2028` inside one.
+        path, number, header = None, 0, False
+        for line in diff.split("\n"):
+            if line.startswith("diff --git "):
+                path, header = None, True
+            elif header and line.startswith("+++ "):
+                target = header_path(line[4:])
+                path = target[2:] if target.startswith("b/") and read(target[2:], doc_links) else None
+            elif line.startswith("@@"):
+                number, header = int(re.match(r"@@ -\S+ \+(\d+)", line).group(1)), False
+            elif not header and line.startswith("+") and path:
+                yield path, number, line[1:]
+                number += 1
+    if worktree:
+        # An untracked file is all added lines; a large one is not read whole (bounded intake).
+        for path in git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+            file = ROOT / path
+            # A link is not followed: it could lead to a secret or out of the repository under an ordinary name.
+            if path and read(path, doc_links) and not file.is_symlink() and file.is_file() \
+                    and file.stat().st_size <= UNTRACKED_LIMIT:
+                text = file.read_bytes().decode("utf-8", errors="replace")
+                yield from ((path, number, line) for number, line in enumerate(text.split("\n"), 1))
+
+
+def adr_covers(path, algorithm, doc_links):
+    """An ADR that lists the file (or a folder holding it) in its sources and names the algorithm."""
+    for adr in sorted((ROOT / "knowledge/decisions").glob("*.md")):
+        sources = [source for _, source in doc_links.doc_sources(adr)]
+        if any(path == source or path.startswith(source + "/") for source in sources) \
+                and algorithm.lower() in adr.read_text(encoding="utf-8", errors="replace").lower():
+            return True
+    return False
+
+
+def main(argv):
+    global ROOT
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--diff", dest="base", required=True)
+    parser.add_argument("--worktree", action="store_true")
+    parser.add_argument("--root", help="repository root (tests)")
+    args = parser.parse_args(argv)
+    if args.root:
+        ROOT = Path(args.root).resolve()
+    doc_links = links()
+    if not doc_links.git_active(ROOT):
+        print("FAIL --diff needs a git repository.", file=sys.stderr)
+        return 1
+
+    # Each added line is judged on its own; a declared non-security use passes with its reason in view.
+    problems, checked = [], 0
+    for path, number, line in added_lines(args.base, args.worktree, doc_links):
+        checked += 1
+        if WAIVER.search(line):
+            continue
+        for name, pattern, replacement in FORBIDDEN:
+            if pattern.search(line):
+                problems.append(f"RULE C1 {path}:{number}: {name} is forbidden (knowledge/policies/crypto.md): use "
+                                f"{replacement}, or mark a non-security use with 'crypto-check: <why>'.")
+        # Every algorithm on the line needs its own ADR: an ADR naming one RSA signature covers no other beside it.
+        names = dict.fromkeys(match.group(0) for pattern in COMPATIBLE for match in pattern.finditer(line))
+        for name in names:
+            if not adr_covers(path, name, doc_links):
+                problems.append(f"RULE C2 {path}:{number}: {name} is for compatibility only "
+                                f"(knowledge/policies/crypto.md): use Ed25519 or ES256 for a signature and argon2id "
+                                f"for a password, or record why in an ADR that lists {path} in its sources and "
+                                f"names {name}.")
+
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(f"RESULT: FAIL ({len(problems)})")
+        return 1
+    print(f"RESULT: PASS ({checked} added lines checked)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

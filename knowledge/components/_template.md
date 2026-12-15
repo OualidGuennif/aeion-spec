@@ -1,7 +1,7 @@
 ---
 type: Component
 title: "Component template"
-description: "Copy this file to specify a component; keep the eight sections."
+description: "Copy this file to specify a component; keep the eight sections, and add `## Interface` when it has screens."
 status: draft
 generated:
   by: aeion-template/1.0

@@ -1,0 +1,59 @@
+schema = "aeion-pack/v1"
+id = "autonomous-factory"
+version = "1.0.0"
+profile_alias = "factory"
+description = "Headless autonomous coding, review and release pack for Aeion Labs repositories"
+
+[skills]
+include = [
+  "build",
+  "debug",
+  "factory-run",
+  "framework",
+  "goldfish-spec",
+  "loop-triage",
+  "okf-update",
+  "plan",
+  "pr-review",
+  "security-scan",
+  "ship",
+  "sign-off",
+  "skill-route",
+  "spec",
+  "test",
+]
+exclude = ["adopt", "pr-taste", "retro", "tech-watch", "template-update"]
+
+[sign_off]
+mode = "headless"
+per_session_receipt = true
+
+[formulas]
+default_standard = "formulas/standard-pr.toml"
+default_critical = "formulas/critical-pr.toml"
+release = "formulas/release-train.toml"
+
+[roles.author]
+harness = "claude"
+read_only = false
+can_push_main = false
+can_merge = false
+
+[roles.reviewer]
+harness = "codex"
+fallback = "agy"
+read_only = true
+must_differ_from = ["author"]
+
+[roles.secops_sentinel]
+required_for_tiers = ["CRITICAL"]
+tools = "none"
+read_only = true
+
+[checks]
+required = [
+  "tools/knowledge/knowledge-check",
+  "tools/knowledge/doc-links",
+  "tools/repo-health/repo-health",
+  "tools/template-tests",
+]

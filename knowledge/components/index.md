@@ -18,6 +18,7 @@ Start from [the template](_template.md).
 | [Integration choices](context-and-architecture.md) | stable | scoped upstream adoption and runtime qualification boundaries |
 | [Æion Template architecture](template-architecture.md) | stable | complete spec, with its diagrams |
 | [Framework mode and the owner's settings](framework-mode.md) | draft | the doc gate's mode and the aeion-framework address; off by default |
+| [Aeion Packs](aeion-packs.md) | stable | declarative `aeion-pack/v1` bundles unifying skills, formulas, roles and checks |
 | [Doc gate](doc-gate.md) | draft | the docs covering a file are read before it is edited; enforce, warn or off |
 | [aeion-spec engine](aeion-engine.md) | stable | `app/packages/server`: Elysia API, SQLite store, Vault, ContextRelay, Axiom03 bridge |
 | [Flue agents](aeion-agents.md) | stable | `app/packages/flue` & `app/packages/shared`: Pi + Flue agents, LiteLLM routing, tools, skills |

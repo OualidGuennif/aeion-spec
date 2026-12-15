@@ -4,9 +4,11 @@
     tools/repo-health/repo-health            print the scorecard; fail on a cap
     tools/repo-health/repo-health --json     the scorecard as JSON
 
-Caps: AGENTS.md at most 120 lines; work/current.md at most 150; no tracked source file (by suffix or shebang) over 1,500
+Caps: AGENTS.md at most 120 lines; work/current.md at most 150; no source file, tracked or untracked (by suffix or shebang), over 1,500
 lines; no comment block over 20 lines; at most nine top-level folders, not counting a folder releases leave out
-(`/name export-ignore`). Spec: knowledge/policies/engineering.md
+(`/name export-ignore`). Warns, never fails: past 20 unfilled handover skeletons; a source file over 600 lines; a
+folder with more than 25 source files of its own; an `apps/<name>` or `packages/<name>` without a README.md.
+Spec: knowledge/policies/engineering.md
 """
 import json
 import re
@@ -19,11 +21,19 @@ SOURCE = {".py", ".ts", ".tsx", ".js", ".mjs", ".java", ".go", ".rs", ".kt", ".s
 COMMENT = re.compile(r"^\s*(//|#|\*|/\*|--)")
 sys.path.insert(0, str(ROOT / ".claude/hooks"))
 from project_files import export_ignored, project_files  # noqa: E402
+import handovers  # noqa: E402
+
+UNFILLED_WARN = 20
+# Past these a person stops finding their way; advice only, so an update never fails an adopted project.
+LONG_FILE_WARN = 600
+CROWDED_FOLDER_WARN = 25
 
 
-def tracked():
+def checked_files():
+    # Untracked, unignored files too: local mode keeps the work uncommitted, and a report on tracked files alone
+    # read "0 big files" over a whole untracked application.
     try:
-        files = project_files(ROOT)
+        files = project_files(ROOT, untracked=True)
     except (OSError, subprocess.SubprocessError) as error:
         print(f"FAIL file enumeration failed: {error}", file=sys.stderr)
         sys.exit(1)
@@ -49,20 +59,29 @@ def longest_comment_block(text):
 
 
 def main(argv):
-    files = tracked()
+    files = checked_files()
     candidates = [p for p in files if is_source(p) and not p.name.startswith("test_")]
     # The versioned passive library preserves upstream formatting; its own integrity check is mandatory.
     catalog = ROOT / "skills/catalog.json"
     passive_pool = (catalog.is_file() and not catalog.is_symlink()
                     and json.loads(catalog.read_text()).get("generator") == "aeion-skill-files-v2")
     sources = [p for p in candidates if not (passive_pool and p.relative_to(ROOT).parts[0] == "skills")]
-    big, blocks = [], []
+    big, blocks, long_files, per_folder = [], [], [], {}
     for p in sources:
         text = p.read_text(encoding="utf-8", errors="replace")
         if text.count("\n") > 1500:
             big.append(p.relative_to(ROOT).as_posix())
+        elif text.count("\n") > LONG_FILE_WARN:
+            long_files.append(p.relative_to(ROOT).as_posix())
         if longest_comment_block(text) > 20:
             blocks.append(p.relative_to(ROOT).as_posix())
+        per_folder[p.parent] = per_folder.get(p.parent, 0) + 1
+    crowded = sorted(folder.relative_to(ROOT).as_posix() for folder, count in per_folder.items()
+                     if count > CROWDED_FOLDER_WARN)
+    # An application or a package says what it is and how to run it, where a person looks first.
+    units = sorted({"/".join(p.relative_to(ROOT).parts[:2]) for p in files
+                    if p.relative_to(ROOT).parts[0] in ("apps", "packages") and len(p.relative_to(ROOT).parts) > 2})
+    no_readme = [unit for unit in units if not (ROOT / unit / "README.md").is_file()]
     lines = lambda rel: (ROOT / rel).read_text(encoding="utf-8").count("\n") if (ROOT / rel).exists() else 0
     top = sorted({p.relative_to(ROOT).parts[0] for p in files if len(p.relative_to(ROOT).parts) > 1 and not p.relative_to(ROOT).parts[0].startswith(".")})
     # A folder release archives leave out (`/name export-ignore`) never ships, so it is not structure.
@@ -72,7 +91,10 @@ def main(argv):
             "source_files_checked": len(sources), "source_suffixes": sorted(SOURCE),
             "passive_pool_source_files_excluded": len(candidates) - len(sources),
             "files_over_1500_lines": big, "comment_blocks_over_20_lines": blocks, "top_level_folders": top,
-            "top_level_folders_not_shipped": [name for name in top if name in unshipped]}
+            "top_level_folders_not_shipped": [name for name in top if name in unshipped],
+            "unfilled_handovers": len(handovers.unfilled_files(ROOT)),
+            "files_over_600_lines": long_files, "folders_over_25_source_files": crowded,
+            "apps_or_packages_without_readme": no_readme}
     if "--json" in argv:
         print(json.dumps(card, indent=2))
     problems = []
@@ -90,6 +112,21 @@ def main(argv):
         print(f"repo-health: AGENTS.md {card['agents_md_lines']} lines, work/current.md {card['work_current_lines']}, "
               f"{len(counted)} top-level folders" + (f" (+{len(top) - len(counted)} not shipped)" if len(top) > len(counted) else "")
               + f", {len(big)} big files, {len(blocks)} long comment blocks")
+        # Ignored and local, so a warning, never a failure: the checkpoint runs this check.
+        if card["unfilled_handovers"] > UNFILLED_WARN:
+            print(f"repo-health: WARN {card['unfilled_handovers']} unfilled handover skeletons in work/handovers/ "
+                  f"(test debris or abandoned closures); session start removes those older than "
+                  f"{handovers.PRUNE_DAYS} days")
+        # One line per kind: session start shows this output, and a long list would push the open tasks out.
+        named = lambda items: ", ".join(items[:3]) + (f", +{len(items) - 3} more" if len(items) > 3 else "")
+        if long_files:
+            print(f"repo-health: WARN {len(long_files)} source file(s) over {LONG_FILE_WARN} lines "
+                  f"({named(long_files)}): split along a real seam")
+        if crowded:
+            print(f"repo-health: WARN {len(crowded)} folder(s) with more than {CROWDED_FOLDER_WARN} source files "
+                  f"({named(crowded)}): split by feature")
+        if no_readme:
+            print(f"repo-health: WARN no README.md in {named(no_readme)}: say what it is and how to run it")
     return 1 if problems else 0
 
 

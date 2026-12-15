@@ -1,0 +1,78 @@
+schema = "aeion-formula/v1"
+id = "standard-pr"
+version = "1.0.0"
+description = "Full PR verification and SHA-locked auto-merge on STANDARD repositories"
+
+[policy]
+tier = "STANDARD"
+max_review_cycles = 5
+stagnation_threshold = 2
+watchdog_hours = 2
+daily_feature_cap = 16
+sensitive_paths_require_passkey = true
+
+[vars]
+repo = { required = true }
+pr_number = { required = true, type = "int" }
+
+[[steps]]
+id = "quarantine_gate"
+kind = "control"
+handler = "wait_j14_undraft"
+description = "Honor trusted <!-- aeion:undraft-after:... --> J+14 quarantine before review"
+
+[[steps]]
+id = "upstream_gate"
+kind = "control"
+needs = ["quarantine_gate"]
+handler = "wait_upstream_dependency"
+description = "Freeze watchdog while PR waits on an upstream repo release"
+
+[[steps]]
+id = "sensitive_files_gate"
+kind = "control"
+needs = ["upstream_gate"]
+handler = "check_sensitive_files"
+description = "Block auto-merge on .github/workflows/**, render.yaml, .env*, CODEOWNERS"
+
+[[steps]]
+id = "bot_ci_kick"
+kind = "control"
+needs = ["sensitive_files_gate"]
+handler = "trigger_bot_pr_ci"
+description = "Reopen github-actions[bot] PR once per head_sha to trigger native CI"
+
+[[steps]]
+id = "ci_green"
+kind = "control"
+needs = ["bot_ci_kick"]
+handler = "wait_ci_green"
+on_conflict = "work:auto_rebase"
+on_failure = "work:fix_ci"
+description = "Require 100% passing CI check-runs on exact head_sha"
+
+[[steps]]
+id = "cap_check"
+kind = "control"
+needs = ["ci_green"]
+handler = "check_daily_merge_cap"
+description = "Check daily feature merge cap before burning review tokens"
+
+[[steps]]
+id = "codex_review"
+kind = "work"
+needs = ["cap_check"]
+target = "codex:gpt-6.2-sol"
+fallback = "agy:gemini-4-neon-high"
+read_only = true
+on_changes_requested = "work:fix_review"
+description = "Independent cross-model adversarial review on exact head_sha"
+
+[[steps]]
+id = "merge_pr"
+kind = "control"
+needs = ["codex_review"]
+handler = "sha_locked_squash_merge"
+delete_branch = true
+close_paperclip = true
+description = "SHA-locked squash merge, branch delete, and Paperclip ticket close"

@@ -9,7 +9,11 @@ description: The checklist that ends a task before it is pushed - tests, docs an
 Done means proven and documented, not "the code is written". Reasons: `AGENTS.md`, definition of done.
 
 ## Process
-1. The tests for what changed (the project's commands in `AGENTS.md`).
+1. The tests for what changed (the project's commands in `AGENTS.md`). A diff that touches an
+   interface: open each changed screen in a real browser at 375 px and 1440 px, light and dark,
+   walk the navigation to it and back, and name the screenshots (kept in `.aeion/tmp/`) in the
+   report. Without a browser, report it NOT OBSERVED and ask the owner to look; never "works"
+   (`knowledge/policies/ui-ux.md`).
 2. `tools/knowledge/doc-links --diff origin/develop --worktree` (`origin/main` without a develop branch; skipped without git): for each L3, update the doc (skill `okf-update`) or add `Docs-Checked: knowledge/<doc>.md -- <why no fact changed>` to a commit message.
 3. `CHANGELOG.md`: a line under `## [Unreleased]` for what users will notice. `work/current.md`: update the task's entry, or delete it when done.
 4. `AGENTS.md`: when a top-level folder, a command or a rule changed. Framework mode on:
