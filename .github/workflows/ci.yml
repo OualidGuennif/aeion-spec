@@ -40,11 +40,11 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
-      # Exact pins, the versions the local suite passes with: an unpinned install takes whatever the index serves.
+      # A hash-locked install, transitive dependencies included: pip refuses a file, version or package the lock lacks.
       - name: Set up Python .venv for OpenShell, Axiom03, and LiteLLM tests
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install --no-cache-dir fastapi==0.163.1 uvicorn==0.54.0 litellm==1.109.1 jsonschema==4.26.0 cryptography==50.0.2
+          .venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r app/requirements.lock
           .venv/bin/python -c '
           import site, sys
           from pathlib import Path
