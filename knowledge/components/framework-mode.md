@@ -113,7 +113,8 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
   per tool call across all files read, under one two-and-a-half-second deadline. A served brief, or a
   definite node `NOT_FOUND` inside a resolved snapshot, is recorded in the doc gate's read set as `axiom:<ID>`;
   an organization-mode refusal of `current` (`SNAPSHOT_REQUIRED`, `AMBIGUOUS_SNAPSHOT`, `CURRENT_UNAVAILABLE`,
-  or a `404 NOT_FOUND` saying `current` needs a digest), an invalid configured snapshot, or any other unserved ID
+  or a `404 NOT_FOUND` saying `current` needs a digest), a pinned digest the service does not hold (or an opaque gateway `404`),
+  an invalid configured snapshot, or any other unserved ID
   fails closed and keeps the file closed in `enforce` until a valid release answers.
 
 ## Invariants
@@ -132,8 +133,8 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
 6. With framework mode off, `axiom-api` sends nothing and no brief is fetched.
 7. An answer bigger than the asked budget is never cut by the client; the service names what did not
    fit in `omissions`, and the client never prints more than `--pages` pages.
-8. A brief that was not served never counts as read: an unreachable service, an invalid snapshot, or
-   an organization-mode refusal of `current` closes the annotated file in `enforce`, while a definite
+8. A brief that was not served never counts as read: an unreachable service, an invalid snapshot, a
+   pinned digest the service does not hold, or an organization-mode refusal of `current` closes the annotated file in `enforce`, while a definite
    node `NOT_FOUND` in a resolved snapshot stays editable so a wrong annotation can be fixed.
 
 | Invariant | Test |
@@ -144,7 +145,7 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
 | 4 | `.claude/hooks/test_hooks.py` (`bash deny settings write`, `path deny: … on .aeion/settings.json`) |
 | 5, 6 | `tools/framework/tests/test_axiom_api.py` (`test_framework_off_sends_nothing`); every test uses a local stand-in |
 | 7 | `test_axiom_api.py` (`test_pages_are_followed_up_to_the_cap`, `test_the_budget_is_bounded`) |
-| 8 | `test_axiom_api.py` (`test_briefs_open_the_gate_only_when_served`, `test_a_brief_is_one_line_of_data`, `test_shell_reads_keep_unserved_requirements_closed`, `test_a_shell_read_shares_the_brief_budget_across_files`, `test_org_mode_current_refusal_keeps_the_file_closed`, `test_snapshot_required_error_code_keeps_the_file_closed`, `test_pinned_snapshot_loads_briefs_and_opens_the_gate`, `test_invalid_snapshot_fails_closed`) |
+| 8 | `test_axiom_api.py` (`test_briefs_open_the_gate_only_when_served`, `test_a_brief_is_one_line_of_data`, `test_shell_reads_keep_unserved_requirements_closed`, `test_a_shell_read_shares_the_brief_budget_across_files`, `test_org_mode_current_refusal_keeps_the_file_closed`, `test_snapshot_required_error_code_keeps_the_file_closed`, `test_pinned_snapshot_loads_briefs_and_opens_the_gate`, `test_a_pinned_snapshot_the_service_does_not_hold_keeps_the_file_closed`, `test_an_unknown_id_in_a_pinned_snapshot_never_locks_its_file`, `test_invalid_snapshot_fails_closed`) |
 
 ## Determinism
 

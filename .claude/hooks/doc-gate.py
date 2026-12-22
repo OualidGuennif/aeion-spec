@@ -123,14 +123,21 @@ def framework_target():
     return url, snapshot, snap_problem
 
 
-def _org_snapshot_refusal(status, code, body, snapshot):
-    """True when an organization-mode service refuses `current` and requires a pinned release digest."""
+def _snapshot_refusal(status, code, body, snapshot):
+    """Why the service refuses the snapshot itself, or None when its answer is about the node."""
+    several = "service serves multiple snapshots; pin AEION_FRAMEWORK_SNAPSHOT or framework_snapshot"
     if code in ("SNAPSHOT_REQUIRED", "AMBIGUOUS_SNAPSHOT", "CURRENT_UNAVAILABLE"):
-        return True
-    if snapshot != "current" or status != 404 or code != "NOT_FOUND" or not isinstance(body, dict):
-        return False
-    detail = str(body.get("detail") or "").lower()
-    return "current" in detail and ("digest" in detail or "serves exactly one" in detail)
+        return several
+    if status != 404 or code != "NOT_FOUND" or not isinstance(body, dict):
+        return None
+    detail = str(body.get("detail") or "").lower().strip()
+    if snapshot == "current":
+        return several if "current" in detail and ("digest" in detail or "serves exactly one" in detail) else None
+    # A digest the service does not hold (or an opaque gateway 404 with no node-level detail)
+    # is a NOT_FOUND too; fail closed unless the answer is specifically about the requested node.
+    if snapshot in detail or "serves one snapshot" in detail or "no release" in detail or detail in ("", "not found"):
+        return f"service does not hold the pinned snapshot {snapshot[:12]}; pin a release it serves"
+    return None
 
 
 def annotations(rel):
@@ -158,8 +165,8 @@ def brief(view):
 
 def briefs(url, ids, snapshot="current", snapshot_problem=None):
     """(lines, served IDs, [(ID, why)] not served) inside BRIEF_DEADLINE. A definite node NOT_FOUND
-    inside a resolved snapshot counts as served so a wrong annotation can be fixed; an organization-mode
-    refusal of `current` fails closed so valid @req annotations are never stripped."""
+    inside a resolved snapshot counts as served so a wrong annotation can be fixed; a refusal of the
+    snapshot itself fails closed so valid @req annotations are never stripped."""
     if snapshot_problem or not snapshot:
         reason = snapshot_problem or "invalid framework snapshot"
         return [], [], [(rid, reason) for rid in ids]
@@ -182,8 +189,7 @@ def briefs(url, ids, snapshot="current", snapshot_problem=None):
         if status == 200 and isinstance(body, dict) and body.get("id") == rid:
             lines.append(brief(body))
             served.append(rid)
-        elif _org_snapshot_refusal(status, code, body, snapshot):
-            reason = "service serves multiple snapshots; pin AEION_FRAMEWORK_SNAPSHOT or framework_snapshot"
+        elif reason := _snapshot_refusal(status, code, body, snapshot):
             missing += [(other, reason) for other in ids[index:]]
             break
         elif status == 404 and code == "NOT_FOUND":

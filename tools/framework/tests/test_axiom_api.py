@@ -323,6 +323,32 @@ class BriefTests(Framework):
                          [f"/v1/snapshots/{digest}/nodes/REQ-001?detail=brief",
                           f"/v1/snapshots/{digest}/nodes/REQ-002?detail=brief"])
 
+    def test_a_pinned_snapshot_the_service_does_not_hold_keeps_the_file_closed(self):
+        digest = "c" * 64
+        self.connect(snapshot=digest)
+        # aeion-framework 1.1's own wording (organization + sandbox mode) and an opaque perimeter-gate 404.
+        for detail in (f"No release with digest {digest} is held",
+                       "This service serves one snapshot, and it is not that one",
+                       "Not found"):
+            with self.subTest(detail):
+                self.service.seen.clear()
+                self.service.route(f"/v1/snapshots/{digest}/nodes/REQ-001",
+                                   lambda query, detail=detail: problem(404, "NOT_FOUND", detail))
+                context = self.read()
+                self.assertIn("Not served: REQ-001 (service does not hold the pinned snapshot cccccccccccc", context)
+                self.assertNotIn("this release holds no such ID", context)
+                self.assertEqual(len(self.service.seen), 1)
+                self.assertEqual(self.edit().returncode, 2)
+
+    def test_an_unknown_id_in_a_pinned_snapshot_never_locks_its_file(self):
+        digest = "c" * 64
+        self.connect(snapshot=digest)
+        for rid in ("REQ-001", "REQ-002"):
+            self.service.route(f"/v1/snapshots/{digest}/nodes/{rid}",
+                               lambda query, rid=rid: problem(404, "NOT_FOUND", f"{rid} is not in this snapshot"))
+        self.assertIn("REQ-001 — NOT_FOUND: this release holds no such ID", self.read())
+        self.assertEqual(self.edit().returncode, 0)
+
     def test_invalid_snapshot_fails_closed(self):
         self.connect(snapshot="not-a-digest")
         context = self.read()

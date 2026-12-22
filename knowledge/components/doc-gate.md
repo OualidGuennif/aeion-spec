@@ -8,7 +8,7 @@ generated:
   at: 2026-11-12
 verified:
   - at: 2026-12-22
-    what: "tools/framework/tests/test_axiom_api.py: 22 passed; organization-mode current refusals (404 NOT_FOUND asking for digest, SNAPSHOT_REQUIRED) and invalid snapshots fail closed, pinned snapshots open the gate"
+    what: "tools/framework/tests/test_axiom_api.py: 24 passed; organization-mode current refusals, unheld pinned snapshot 404s (including opaque gateway 404s), and invalid snapshots fail closed, while definite node NOT_FOUND stays editable"
   - at: 2026-11-12
     what: "tools/framework/tests/test_axiom_api.py: 16 passed; shell reads load briefs, retain unserved refusals and share the eight-ID cap"
   - at: 2026-11-23
