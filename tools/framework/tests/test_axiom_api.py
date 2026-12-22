@@ -40,11 +40,15 @@ class Framework(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.service = Service()
         self.addCleanup(self.service.close)
-        self.env = {k: v for k, v in os.environ.items() if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_TOKEN")}
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_SNAPSHOT", "AEION_FRAMEWORK_TOKEN")}
 
-    def connect(self, url=None):
+    def connect(self, url=None, snapshot=None):
         (self.root / ".aeion").mkdir(exist_ok=True)
-        (self.root / ".aeion/settings.json").write_text(json.dumps({"framework": url or self.service.url}))
+        payload = {"framework": url or self.service.url}
+        if snapshot is not None:
+            payload["framework_snapshot"] = snapshot
+        (self.root / ".aeion/settings.json").write_text(json.dumps(payload))
 
     def api(self, *args):
         return subprocess.run([sys.executable, str(CLI), *args, "--root", str(self.root)] if args and args[0] != "--help"
@@ -278,6 +282,65 @@ class BriefTests(Framework):
         self.service.route("/v1/snapshots/current/nodes/REQ-002", lambda query: problem(404, "NOT_FOUND", "absent"))
         self.assertIn("REQ-001 — NOT_FOUND: this release holds no such ID", self.read())
         self.assertEqual(self.edit().returncode, 0)
+
+    def test_org_mode_current_refusal_keeps_the_file_closed(self):
+        # aeion-framework 1.1.9-1.1.10 in organization mode answers 404 NOT_FOUND for `current`:
+        # the gate must fail closed instead of telling the agent to strip valid @req annotations.
+        self.connect()
+        detail = "`current` names the snapshot of a service that serves exactly one; name a digest"
+        self.service.route("/v1/snapshots/current/nodes/REQ-001", lambda query: problem(404, "NOT_FOUND", detail))
+        self.service.route("/v1/snapshots/current/nodes/REQ-002", lambda query: problem(404, "NOT_FOUND", detail))
+        context = self.read()
+        self.assertIn("Not served: REQ-001", context)
+        self.assertIn("AEION_FRAMEWORK_SNAPSHOT", context)
+        self.assertNotIn("this release holds no such ID", context)
+        # Stops after the first org-mode refusal rather than retrying every remaining @req on `current`.
+        self.assertEqual(len(self.service.seen), 1)
+        self.assertEqual(self.edit().returncode, 2)
+
+    def test_snapshot_required_error_code_keeps_the_file_closed(self):
+        self.connect()
+        self.service.route(
+            "/v1/snapshots/current/nodes/REQ-001",
+            lambda query: problem(400, "SNAPSHOT_REQUIRED", "name a release digest"),
+        )
+        context = self.read()
+        self.assertIn("Not served: REQ-001", context)
+        self.assertIn("REQ-002", context)
+        self.assertEqual(len(self.service.seen), 1)
+        self.assertEqual(self.edit().returncode, 2)
+
+    def test_pinned_snapshot_loads_briefs_and_opens_the_gate(self):
+        digest = "c" * 64
+        self.connect(snapshot=digest)
+        self.service.set(f"/v1/snapshots/{digest}/nodes/REQ-001", 200, view("REQ-001"))
+        self.service.set(f"/v1/snapshots/{digest}/nodes/REQ-002", 200, view("REQ-002"))
+        context = self.read()
+        self.assertIn("REQ-001 — Requirement", context)
+        self.assertIn("REQ-002 — Requirement", context)
+        self.assertEqual(self.edit().returncode, 0)
+        self.assertEqual([path for path, _ in self.service.seen],
+                         [f"/v1/snapshots/{digest}/nodes/REQ-001?detail=brief",
+                          f"/v1/snapshots/{digest}/nodes/REQ-002?detail=brief"])
+
+    def test_invalid_snapshot_fails_closed(self):
+        self.connect(snapshot="not-a-digest")
+        context = self.read()
+        self.assertIn("Not served: REQ-001", context)
+        self.assertEqual(self.service.seen, [])
+        self.assertEqual(self.edit().returncode, 2)
+
+    def test_axiom_api_uses_configured_snapshot_and_allows_cli_override(self):
+        digest = "d" * 64
+        other = "e" * 64
+        self.connect(snapshot=digest)
+        self.service.set(f"/v1/snapshots/{digest}/nodes/REQ-001", 200, view("REQ-001"))
+        self.service.set(f"/v1/snapshots/{other}/nodes/REQ-001", 200, view("REQ-001"))
+        self.assertEqual(self.api("node", "REQ-001").returncode, 0)
+        self.assertEqual(self.api("node", "REQ-001", "--snapshot", other).returncode, 0)
+        self.assertEqual([path for path, _ in self.service.seen],
+                         [f"/v1/snapshots/{digest}/nodes/REQ-001?detail=brief",
+                          f"/v1/snapshots/{other}/nodes/REQ-001?detail=brief"])
 
     def test_an_unreachable_service_keeps_the_file_closed(self):
         self.connect("http://127.0.0.1:9")

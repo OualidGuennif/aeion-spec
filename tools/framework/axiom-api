@@ -122,7 +122,7 @@ def snapshot(text):
 
 def parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--snapshot", type=snapshot, default="current")
+    common.add_argument("--snapshot", type=snapshot, default=None)
     common.add_argument("--root", default=str(ROOT), help=argparse.SUPPRESS)
     page = argparse.ArgumentParser(add_help=False)
     page.add_argument("--budget", type=budget, default=BUDGET[2])
@@ -167,7 +167,14 @@ def main(argv):
         print(f"axiom-api: framework mode is off ({problem or 'no API address'}); "
               "the owner connects it with tools/aeion-settings framework <url>", file=sys.stderr)
         return 3
-    release = f"/v1/snapshots/{args.snapshot}"
+    if args.snapshot is not None:
+        release_id = args.snapshot
+    else:
+        release_id, _, snap_problem = settings.framework_snapshot(Path(args.root))
+        if snap_problem or not release_id:
+            print(f"axiom-api: {snap_problem or 'invalid snapshot'}", file=sys.stderr)
+            return 1
+    release = f"/v1/snapshots/{release_id}"
     try:
         if args.command == "ready":
             answer = fetch(url, "/health/ready")
