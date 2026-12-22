@@ -6,6 +6,10 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-22
+
+- security(ci): install Python deps from a hash-locked lockfile (AEI-74) (#18)
+
 ## [0.2.6] - 2026-12-15
 
 - chore: update Æion Template to v4.7.0 (#16)
