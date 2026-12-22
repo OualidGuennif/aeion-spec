@@ -11,6 +11,10 @@ sources:
   - id: ci
     resource: ../../.github/workflows/ci.yml
     title: "CI"
+  - resource: ../../app/requirements.lock
+    title: "The hash-locked Python dependencies"
+  - resource: ../../app/tests/test_dependency_lock.py
+    title: "test_dependency_lock.py, which names this doc as its spec"
   - id: lsp
     resource: ../../tools/claude-plugins/native-lsp/.lsp.json
     title: "Language-server registrations"
@@ -54,7 +58,7 @@ CI action revisions are pinned to upstream commit SHAs; review upstream changes 
 | Cryptography in a change | `tools/security/crypto-check --diff BASE`: a forbidden algorithm, or a compatibility-only one without its ADR ([crypto policy](../policies/crypto.md); skill `security-scan`) | the root, in git |
 | The template's own test suites (hooks, tools, evals, push gate, release, context, the crypto check, the owner's settings, packs, adapters including the OpenCode, Pi and dsh plugins and the Pi RPC bridge, connector drift, the tag-pinned desktop install, loops) | `tools/template-tests` (each suite also runs alone; the script lists them) | root; Node 18+ for the three JavaScript adapter suites, reported NOT RUN without it |
 | Connector copies | `tools/agents/adapter-check` (`--root` for a project that adopted the template) | the root |
-| Application (CI job `app-tests`) | `bun install --frozen-lockfile && bun run typecheck && bun --cwd packages/web build`, then `bun test packages/server/test`; Python contracts with `.venv/bin/python -m unittest discover -s app/tests` | `app/` for the Bun steps, the root for Python; Bun 1.4.4 and a `.venv` with exact pins: fastapi 0.163.1, uvicorn 0.54.0, litellm 1.109.1, jsonschema 4.26.0, cryptography 50.0.2 |
+| Application (CI job `app-tests`) | `bun install --frozen-lockfile && bun run typecheck && bun --cwd packages/web build`, then `bun test packages/server/test`; Python contracts with `.venv/bin/python -m unittest discover -s app/tests` | `app/` for the Bun steps, the root for Python; Bun 1.4.4 and a `.venv` installed from the hash-locked `app/requirements.lock` ([Python dependency lock](#python-dependency-lock)) |
 
 `stale` and `orphans` reject a missing root or `knowledge/` directory with a nonzero exit;
 `orphans` also requires `knowledge/index.md`. An absent tree is not a successful empty check.
@@ -200,6 +204,28 @@ allow it. In the human profile it refuses with exit 2 and one line, and writes n
 itself exits 0 on an `on_demand` event outside the factory, checking and marking nothing. `factory-run`
 and `goldfish-spec` run it, fix its findings until it exits 0, put its output in the report, then
 stop; the Stop hook re-checks at the stop.
+
+## Python dependency lock
+
+`app/requirements.txt` holds the direct pins; `app/requirements.lock` holds every package they need,
+transitive ones included, each at an exact version with the sha256 of every file PyPI lists. CI and the README
+install the lock in hash mode, wheels only, into a fresh venv:
+
+```bash
+python3 -m venv --clear .venv && .venv/bin/pip install --require-hashes --only-binary=:all: -r app/requirements.lock
+```
+
+`--clear` matters: `--require-hashes` skips a package that is already installed, so a reused venv would go
+unverified. After a change to `app/requirements.txt`, regenerate the lock from the root with uv:
+
+```bash
+uv pip compile app/requirements.txt --universal --python-version 3.11 --generate-hashes --only-binary :all: --emit-build-options --exclude-newer YYYY-MM-DDT00:00:00Z -o app/requirements.lock
+```
+
+`--exclude-newer` is the day of the regeneration minus 14 days, so every locked file has been public for
+at least two weeks. Commit both files together: `app/tests/test_dependency_lock.py` fails when they
+disagree, when an entry lacks a hash, when a workflow's pip step names a package or skips the hashed
+lock, or when this doc or the README shows a pip command without `--require-hashes`.
 
 ## Language servers
 

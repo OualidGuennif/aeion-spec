@@ -25,12 +25,13 @@ with Builder API delivery.
 
 ## Run it
 
-Requirements: **Bun 1.2+**, **Python 3.11+**, `.venv` (with `litellm`, `fastapi`, `uvicorn`, `jsonschema`),
-and optional NVIDIA `openshell` + Docker for microVM isolation.
+Requirements: **Bun 1.2+**, **Python 3.11+**, `.venv` installed from the hash-locked `app/requirements.lock`
+([how to regenerate it](knowledge/operations/build-and-test.md#python-dependency-lock)), and optional NVIDIA
+`openshell` + Docker for microVM isolation.
 
 ```bash
 cd app && bun install --frozen-lockfile && bun --cwd packages/web build && cd ..
-python3 -m venv .venv && .venv/bin/pip install fastapi uvicorn litellm jsonschema
+python3 -m venv --clear .venv && .venv/bin/pip install --require-hashes --only-binary=:all: -r app/requirements.lock
 echo 'OPENCODE_API_KEY=...' > .env         # optional server/test env; never committed
 ./app/serve                                # Next.js http://127.0.0.1:4170 + Elysia :4171
 ```
