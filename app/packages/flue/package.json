@@ -11,14 +11,14 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.4.0",
-    "@flue/cli": "2.3.0",
-    "@flue/runtime": "2.3.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@flue/cli": "2.3.1",
+    "@flue/runtime": "2.3.1",
     "valibot": "1.5.0"
   },
   "overrides": {
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@modelcontextprotocol/client": "2.4.0",
-    "@modelcontextprotocol/server": "2.4.0"
+    "@modelcontextprotocol/client": "2.5.0",
+    "@modelcontextprotocol/server": "2.5.0"
   }
 }

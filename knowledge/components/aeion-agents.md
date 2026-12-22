@@ -19,7 +19,7 @@ sources:
   - resource: ../../app/packages/shared/src/index.ts
     title: "Shared package exports"
   - resource: ../../app/packages/flue/package.json
-    title: "Pinned Flue 2.3.0 & Pi 1.4.0 harness versions"
+    title: "Pinned Flue 2.3.1 & pi-ai 1.8.0 harness versions"
   - resource: ../../app/packages/flue/src/common.ts
     title: "Input blocks, bridge tools, typed submissions"
   - resource: ../../app/packages/flue/src/provider.ts
@@ -43,8 +43,8 @@ sources:
 ## Intent
 
 Run every piece of model work as a dedicated agent with only the tools and the skill its role needs,
-on the [Flue](https://flueframework.com/) harness (`@flue/cli` and `@flue/runtime` 2.3.0, on Pi's
-`@earendil-works/pi-ai` 1.4.0), routed through LiteLLM across seven user-configured providers
+on the [Flue](https://flueframework.com/) harness (`@flue/cli` and `@flue/runtime` 2.3.1, on Pi's
+`@earendil-works/pi-ai` 1.8.0), routed through LiteLLM across seven user-configured providers
 (`anthropic`, `openai`, `deepinfra`, `openrouter`, `mistral`, `deepseek`, `opencode-go`). Agents
 propose; the Bun/Elysia server validates, decrypts vault secrets only at dispatch time in memory, and
 never lets an agent hold plaintext API keys or write directly to source trees.

@@ -9,8 +9,8 @@ with Builder API delivery.
    runs strictly in memory (`:memory:`) with zero disk persistence and instant wipe on exit or TTL expiry.
 2. **Release Tableau & Dual-Satisfaction Goldfish Loop.** Manage scoped releases across `Idea` →
    `Goldfish Interview` → `Automated Review` → `Validated`. Elephant interrogates requirements while
-   fresh zero-history Goldfish personas attack independently via Flue (`@flue/runtime` 2.3.0) + Pi
-   (`@earendil-works/pi-ai` 1.4.0) behind a loopback ContextRelay + LiteLLM bridge supporting 7 providers
+   fresh zero-history Goldfish personas attack independently via Flue (`@flue/runtime` 2.3.1) + Pi
+   (`@earendil-works/pi-ai` 1.8.0) behind a loopback ContextRelay + LiteLLM bridge supporting 7 providers
    (`anthropic`, `openai`, `deepinfra`, `openrouter`, `mistral`, `deepseek`, `opencode-go`) and per-role
    model mixing.
 3. **Zero-Trust OpenShell Source Quarantine.** Projects support greenfield `empty` sources, `github_public`,

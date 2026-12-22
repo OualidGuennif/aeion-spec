@@ -6,6 +6,10 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+- chore(deps): J+14 batch (AEI-84): fastapi 0.165.2, litellm 1.112.3, uvicorn 0.56.0, `@earendil-works/pi-ai`
+  1.8.0, `@flue/cli` and `@flue/runtime` 2.3.1, next 16.5.1, MCP client and server 2.5.0; every new
+  locked version, transitives included, was at least 14 days old
+
 ## [0.3.0] - 2026-12-22
 
 - feat(spec,hooks): AxiomSpec 0.3 migration, PROJECT-010 import, axiom.lock.json & org-mode doc-gate (#20)
