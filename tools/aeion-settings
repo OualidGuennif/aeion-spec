@@ -54,6 +54,12 @@ def show(root):
         print("framework: off (no API address; turn it on with tools/aeion-settings framework <url>)")
     else:
         print(f"framework: on → {url} (from {'AEION_FRAMEWORK_URL' if source == 'env' else settings.SETTINGS})")
+        snap, snap_source, snap_problem = settings.framework_snapshot(root)
+        if snap_problem:
+            print(f"framework snapshot: invalid ({snap_problem})")
+        elif snap_source:
+            origin = "AEION_FRAMEWORK_SNAPSHOT" if snap_source == "env" else settings.SETTINGS
+            print(f"framework snapshot: {snap} (from {origin})")
     return 0
 
 
@@ -125,7 +131,7 @@ def run_sign_off(root, session):
     return findings
 
 
-def connect(root, url):
+def connect(root, url, snapshot=None):
     # No address on the command line: ask the owner, never guess one.
     if url is None:
         if not sys.stdin.isatty():
@@ -137,6 +143,11 @@ def connect(root, url):
     if problem:
         print(f"framework: refused, {problem}", file=sys.stderr)
         return 1
+    if snapshot is not None:
+        snap_problem = settings.snapshot_problem(snapshot)
+        if snap_problem:
+            print(f"framework: refused snapshot, {snap_problem}", file=sys.stderr)
+            return 1
     url = url.strip().rstrip("/")
     # A service that is not ready, or runs a release outside the supported range, is never saved.
     version, problem = settings.health(url)
@@ -144,7 +155,10 @@ def connect(root, url):
         print(f"framework: refused, {problem}; nothing saved", file=sys.stderr)
         return 1
     data, problem = settings.load(root)
-    settings.save(root, {**data, "framework": url})
+    updated = {**data, "framework": url}
+    if snapshot is not None:
+        updated["framework_snapshot"] = snapshot.strip()
+    settings.save(root, updated)
     # A probe cached while the service was down would tell the next session start it still is.
     (root / settings.HEALTH_CACHE).unlink(missing_ok=True)
     print(f"framework: on → {url} (aeion-framework {version}, ready), saved in {settings.SETTINGS}")
@@ -172,6 +186,8 @@ def main(argv):
     sign_off.add_argument("--run", action="store_true", help="factory profile: run the Stop hook's checks now")
     framework = sub.add_parser("framework", allow_abbrev=False)
     framework.add_argument("url", nargs="?")
+    framework.add_argument("--snapshot", default=None,
+                           help="optional release digest (64 lowercase hex) or 'current'")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     if args.profile_flag is not None:
@@ -195,10 +211,11 @@ def main(argv):
     if args.url == "off":
         data, _ = settings.load(root)
         data.pop("framework", None)
+        data.pop("framework_snapshot", None)
         settings.save(root, data)
         print("framework: off")
         return 0
-    return connect(root, args.url)
+    return connect(root, args.url, args.snapshot)
 
 
 if __name__ == "__main__":

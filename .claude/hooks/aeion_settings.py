@@ -1,11 +1,12 @@
 # Spec: knowledge/components/framework-mode.md
 """The owner's per-clone settings, read the same way by every hook and tool.
 
-.aeion/settings.json (ignored local state, with or without git) holds three keys:
-  doc_gate   "enforce" (the default), "warn" or "off": what the doc gate does before an edit
-  framework  the aeion-framework API address; its presence is what turns framework mode on
-  profile    "human" (the default) or "factory": selects the skill set and headless sign-off
-AEION_FRAMEWORK_URL overrides the address and AEION_PROFILE overrides the profile for one process
+.aeion/settings.json (ignored local state, with or without git) holds:
+  doc_gate            "enforce" (the default), "warn" or "off": what the doc gate does before an edit
+  framework           the aeion-framework API address; its presence is what turns framework mode on
+  framework_snapshot  "current" (the default) or a 64-hex release digest for organization-mode services
+  profile             "human" (the default) or "factory": selects the skill set and headless sign-off
+AEION_FRAMEWORK_URL, AEION_FRAMEWORK_SNAPSHOT and AEION_PROFILE override the file for one process
 tree (CI, a container, a sandbox, Orca); AEION_FRAMEWORK_TOKEN, never stored, is sent to a gateway.
 A file that cannot be read fails closed: the gate enforces, framework mode is off, profile is human."""
 import hashlib
@@ -49,6 +50,7 @@ HEALTH_SECONDS = 600
 # aeion-framework's code annotation: a comment holding "@req", then the IDs of the requirements the code
 # implements on the same line, separated by spaces or commas; "@req:" and "@req(" open it too.
 ID = re.compile(r"^[A-Z][A-Z0-9_]*-[0-9]{3,6}\Z")
+SNAPSHOT = re.compile(r"^([0-9a-f]{64}|current)\Z")
 REQ_MARK = re.compile(r"@req\b[:(]?")
 REQ_NEXT = re.compile(r"[ \t]*,?[ \t]*([A-Z][A-Z0-9_]*-[0-9]{3,6})\b")
 REQ_GIT = r"@req[:(]?[[:space:]]*[A-Z][A-Z0-9_]*-[0-9]{3,6}"
@@ -410,6 +412,33 @@ def framework(root):
     if problem:
         return None, "file", f"{SETTINGS} framework: {problem}; framework mode is off"
     return url.strip().rstrip("/"), "file", None
+
+
+def snapshot_problem(value):
+    """Why value cannot name an aeion-framework snapshot, or None."""
+    if not isinstance(value, str) or not SNAPSHOT.fullmatch(value.strip()):
+        return "must be 'current' or a release digest of 64 lowercase hex digits"
+    return None
+
+
+def framework_snapshot(root):
+    """(snapshot or None, source "env" | "file" | None, problem or None). Default: 'current'."""
+    env = os.environ.get("AEION_FRAMEWORK_SNAPSHOT")
+    if env is not None and env.strip():
+        problem = snapshot_problem(env)
+        if problem:
+            return None, "env", f"AEION_FRAMEWORK_SNAPSHOT: {problem}"
+        return env.strip(), "env", None
+    data, problem = load(root)
+    if problem:
+        return None, "file", problem
+    value = data.get("framework_snapshot")
+    if value is None:
+        return "current", None, None
+    problem = snapshot_problem(value)
+    if problem:
+        return None, "file", f"{SETTINGS} framework_snapshot: {problem}"
+    return value.strip(), "file", None
 
 
 def supported(version):

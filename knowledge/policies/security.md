@@ -223,9 +223,11 @@ credentials. Loops never deploy, restart, migrate data or change a setting.
 
 - CI runs gitleaks, OSV-Scanner and Semgrep (and Trivy when there are images); a skipped job is
   not a pass; a real finding is never suppressed to get a green run. A verified false positive goes in
-  `.gitleaksignore` by its exact fingerprint, with a comment saying what the value is; an unpatched
-  upstream dependency advisory with an explicit owner waiver may carry a dated `ignoreUntil` entry
-  and reachability rationale in `app/osv-scanner.toml` until a patched version ships.
+  `.gitleaksignore` by its exact fingerprint, with a comment saying what the value is; an upstream
+  dependency advisory with no patched version, or whose patched version is still in the 14-day
+  quarantine (`SECURITY.md`), may carry, with an explicit owner waiver, a dated `ignoreUntil` entry
+  and reachability rationale in `app/osv-scanner.toml` until that version can be adopted. A critical
+  advisory takes the fast lane of `SECURITY.md` instead.
 - A pull request touching authentication, infrastructure, CI or secret handling gets
   `/claude-security` on its changes (skill `security-scan`); the outer loop scans the codebase
   weekly.

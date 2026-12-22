@@ -34,7 +34,8 @@ class SettingsTests(unittest.TestCase):
         self.service = Service()
         self.addCleanup(self.service.close)
         # The tests set the environment they need; the owner's own address never leaks in.
-        clean = {k: v for k, v in os.environ.items() if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_TOKEN", "AEION_PROFILE")}
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_SNAPSHOT", "AEION_FRAMEWORK_TOKEN", "AEION_PROFILE")}
         patcher = patch.dict(os.environ, clean, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -45,7 +46,7 @@ class SettingsTests(unittest.TestCase):
 
     def cli(self, *args, env=None):
         environment = {k: v for k, v in os.environ.items()
-                       if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_TOKEN", "AEION_PROFILE")}
+                       if k not in ("AEION_FRAMEWORK_URL", "AEION_FRAMEWORK_SNAPSHOT", "AEION_FRAMEWORK_TOKEN", "AEION_PROFILE")}
         return subprocess.run([sys.executable, str(CLI), "--root", str(self.root), *args], capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, env={**environment, **(env or {})}, timeout=30)
 
@@ -117,6 +118,29 @@ class SettingsTests(unittest.TestCase):
             url, source, problem = settings.framework(self.root)
             self.assertEqual((url, source), (None, "env"))
             self.assertIn("AEION_FRAMEWORK_URL", problem)
+
+    def test_framework_snapshot_validation_precedence_and_cli(self):
+        digest = "a" * 64
+        other = "b" * 64
+        self.assertEqual(settings.framework_snapshot(self.root), ("current", None, None))
+        self.write(json.dumps({"framework": self.service.url, "framework_snapshot": digest}))
+        self.assertEqual(settings.framework_snapshot(self.root), (digest, "file", None))
+        with patch.dict(os.environ, {"AEION_FRAMEWORK_SNAPSHOT": other}):
+            self.assertEqual(settings.framework_snapshot(self.root), (other, "env", None))
+        with patch.dict(os.environ, {"AEION_FRAMEWORK_SNAPSHOT": "latest"}):
+            snap, source, problem = settings.framework_snapshot(self.root)
+            self.assertEqual((snap, source), (None, "env"))
+            self.assertIn("AEION_FRAMEWORK_SNAPSHOT", problem)
+        # CLI saves validated --snapshot, rejects malformed ones, and clears it on `framework off`.
+        bad = self.cli("framework", self.service.url, "--snapshot", "not-hex")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("refused snapshot", bad.stderr)
+        ok = self.cli("framework", self.service.url, "--snapshot", other)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        shown = self.cli()
+        self.assertIn(f"framework snapshot: {other}", shown.stdout)
+        self.assertEqual(self.cli("framework", "off").returncode, 0)
+        self.assertEqual(settings.framework_snapshot(self.root), ("current", None, None))
 
     def test_the_supported_range(self):
         for version in ("1.1.0", "1.1.9", "1.9.0", "1.1.9-rc1", "1.2"):

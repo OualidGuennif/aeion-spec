@@ -1,12 +1,18 @@
 {
-  "format": "axiomspec/0.1",
-  "profile": "AX-CORE-0.1",
+  "format": "axiomspec/0.3",
+  "profile": "AX-CORE-0.3",
+  "release": {
+    "version": "0.2.7",
+    "previous": null,
+    "compatibility": []
+  },
   "project": {
     "id": "PROJECT-001",
     "name": "Æion Spec",
     "owner": "ACTOR-001",
     "mode": "product",
-    "description": "Zero-trust specification and adversarial Goldfish workbench built with Bun + Elysia + Eden + Next.js, Flue + Pi behind LiteLLM, and OpenShell, compiling AxiomSpec 0.3 contracts and aeion-observability exports."
+    "description": "Zero-trust specification and adversarial Goldfish workbench built with Bun + Elysia + Eden + Next.js, Flue + Pi behind LiteLLM, and OpenShell, compiling AxiomSpec 0.3 contracts and aeion-observability exports.",
+    "weight_minor_units": 1
   },
   "actors": [
     {
@@ -22,6 +28,54 @@
       "binding_status": "asserted"
     }
   ],
+  "approval": {
+    "policy": {
+      "low": {
+        "approvers": 0,
+        "methods": []
+      },
+      "medium": {
+        "approvers": 0,
+        "methods": []
+      },
+      "high": {
+        "approvers": 0,
+        "methods": []
+      },
+      "critical": {
+        "approvers": 0,
+        "methods": []
+      }
+    },
+    "keys": []
+  },
+  "imports": [
+    {
+      "id": "IMP-001",
+      "project_id": "PROJECT-010",
+      "version": "1.1.11",
+      "spec_sha256": "be290b0904acccdf61da3d5e544e30eeef005c60b053b769aacc3a5223ac4dcf",
+      "uses": [
+        {
+          "external_id": "TERM-001",
+          "local_ids": [
+            "REQ-013",
+            "REQ-024"
+          ],
+          "rationale": "aeion-spec compiles and exports AxiomSpec 0.3 releases identified by canonical 64-hex snapshot digest (TERM-001) consumed by the build factory."
+        },
+        {
+          "external_id": "REQ-002",
+          "local_ids": [
+            "REQ-013",
+            "REQ-023"
+          ],
+          "rationale": "Organization-mode AxiomSpec services refuse the unpinned current alias (400 SNAPSHOT_REQUIRED), so aeion-spec exports and gates must pin explicit release digests."
+        }
+      ]
+    }
+  ],
+  "exports": [],
   "sources": [
     {
       "id": "SRC-001",
@@ -32,6 +86,7 @@
     }
   ],
   "environments": [],
+  "flags": [],
   "nodes": [
     {
       "id": "GOAL-001",
@@ -134,7 +189,9 @@
         "trigger": null,
         "feature": null,
         "subject": "agent launcher",
-        "response": "send the turn's message only through --message and the supporting material only through the input file"
+        "response": "send the turn's message only through --message and the supporting material only through the input file",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -158,7 +215,9 @@
         "trigger": null,
         "feature": null,
         "subject": "agent launcher",
-        "response": "request reasoning effort max with thinking enabled on every model call"
+        "response": "request reasoning effort max with thinking enabled on every model call",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -182,7 +241,9 @@
         "trigger": "a request carries an unknown run token or names another model",
         "feature": null,
         "subject": "gateway",
-        "response": "refuse the request without contacting the upstream"
+        "response": "refuse the request without contacting the upstream",
+        "weight_minor": 100,
+        "flag_id": null
       }
     },
     {
@@ -206,7 +267,9 @@
         "trigger": "a submission does not match its schema",
         "feature": null,
         "subject": "agent gateway",
-        "response": "refuse it with the failing fields and record nothing"
+        "response": "refuse it with the failing fields and record nothing",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -230,7 +293,9 @@
         "trigger": "a schema-valid submission fails a deterministic check",
         "feature": null,
         "subject": "agent gateway",
-        "response": "record the value and return the failing checks until the attempts run out"
+        "response": "record the value and return the failing checks until the attempts run out",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -254,7 +319,9 @@
         "trigger": "the Elephant anchors a hypothesis",
         "feature": null,
         "subject": "brainstorm",
-        "response": "store the hypothesis the Elephant passed to its tool and open the readiness gate"
+        "response": "store the hypothesis the Elephant passed to its tool and open the readiness gate",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -278,7 +345,9 @@
         "trigger": "the owner opens the Goldfish review",
         "feature": null,
         "subject": "brainstorm",
-        "response": "run seven reviewers that receive the hypothesis and never the conversation"
+        "response": "run seven reviewers that receive the hypothesis and never the conversation",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -302,7 +371,9 @@
         "trigger": "a reviewer fails twice",
         "feature": null,
         "subject": "Goldfish review",
-        "response": "report the reviewer as not run, never as having no findings"
+        "response": "report the reviewer as not run, never as having no findings",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -326,7 +397,9 @@
         "trigger": "a proposed edit's text does not occur exactly once in the document",
         "feature": null,
         "subject": "design review",
-        "response": "refuse the edit and tell the resolver"
+        "response": "refuse the edit and tell the resolver",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -350,7 +423,9 @@
         "trigger": "the analyst submits a fragment",
         "feature": null,
         "subject": "spec studio",
-        "response": "store the requirement with lowercase clauses and no final period"
+        "response": "store the requirement with lowercase clauses and no final period",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -374,7 +449,9 @@
         "trigger": "an agent submission or patch sets a decision's answer",
         "feature": null,
         "subject": "spec studio",
-        "response": "keep the decision unanswered"
+        "response": "keep the decision unanswered",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -398,7 +475,9 @@
         "trigger": "a blocking decision or assumption is still open",
         "feature": null,
         "subject": "spec studio",
-        "response": "refuse the approval and keep the feature in the interview"
+        "response": "refuse the approval and keep the feature in the interview",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -422,7 +501,9 @@
         "trigger": "the owner approves a ready feature",
         "feature": null,
         "subject": "spec studio",
-        "response": "write an eight-section file of at most 12,000 bytes with acceptance checks and its manifest row"
+        "response": "write an eight-section file of at most 12,000 bytes with acceptance checks and its manifest row",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -446,7 +527,9 @@
         "trigger": "a write path is not literal, hidden, parental or outside the product roots",
         "feature": null,
         "subject": "spec studio",
-        "response": "report a write-paths issue and block the export"
+        "response": "report a write-paths issue and block the export",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -470,7 +553,9 @@
         "trigger": "an answer cites a number no tool returned in that run",
         "feature": null,
         "subject": "docs assistant",
-        "response": "drop the citation from the sources"
+        "response": "drop the citation from the sources",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -494,7 +579,9 @@
         "trigger": "the librarian opens a page section",
         "feature": null,
         "subject": "docs assistant",
-        "response": "return the section down to the next heading of the same level"
+        "response": "return the section down to the next heading of the same level",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -518,7 +605,9 @@
         "trigger": "a request names another host, or a write lacks the custom header or a JSON body",
         "feature": null,
         "subject": "web server",
-        "response": "refuse the request with status 403"
+        "response": "refuse the request with status 403",
+        "weight_minor": 100,
+        "flag_id": null
       }
     },
     {
@@ -542,7 +631,9 @@
         "trigger": "a session or feature name is not a plain lowercase name",
         "feature": null,
         "subject": "store",
-        "response": "refuse the name before it becomes a path"
+        "response": "refuse the name before it becomes a path",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -566,7 +657,9 @@
         "trigger": null,
         "feature": null,
         "subject": "Markdown renderer",
-        "response": "escape HTML and drop unsafe links, checking a link before rewriting it"
+        "response": "escape HTML and drop unsafe links, checking a link before rewriting it",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -590,7 +683,9 @@
         "trigger": null,
         "feature": null,
         "subject": "web server",
-        "response": "report the model, reasoning level and readiness without any key or stack trace"
+        "response": "report the model, reasoning level and readiness without any key or stack trace",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -614,7 +709,9 @@
         "trigger": "a patch still fails its checks when its attempts run out, or sets a value outside the AxiomSpec schema",
         "feature": null,
         "subject": "spec studio",
-        "response": "leave the specification unchanged and tell the owner which check still fails"
+        "response": "leave the specification unchanged and tell the owner which check still fails",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -638,7 +735,9 @@
         "trigger": "a save would add a strict JSON, schema, reference or BCIR error",
         "feature": null,
         "subject": "spec studio",
-        "response": "refuse the save and leave the stored specification unchanged"
+        "response": "refuse the save and leave the stored specification unchanged",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -662,7 +761,9 @@
         "trigger": "the schema check fails",
         "feature": null,
         "subject": "spec studio",
-        "response": "report the other design gates as unknown and the feature as not ready"
+        "response": "report the other design gates as unknown and the feature as not ready",
+        "weight_minor": 50,
+        "flag_id": null
       }
     },
     {
@@ -686,7 +787,9 @@
         "trigger": "the aeion-observability catalog cannot be read",
         "feature": null,
         "subject": "spec studio",
-        "response": "refuse the approval and name the setting to fix"
+        "response": "refuse the approval and name the setting to fix",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -710,7 +813,9 @@
         "trigger": "the configured host is not a loopback address, or a request comes from another machine",
         "feature": null,
         "subject": "web server",
-        "response": "refuse to start, or refuse the request with status 403"
+        "response": "refuse to start, or refuse the request with status 403",
+        "weight_minor": 100,
+        "flag_id": null
       }
     },
     {
@@ -734,7 +839,9 @@
         "trigger": "a request's Content-Length is not plain digits or exceeds the limit",
         "feature": null,
         "subject": "web server and gateway",
-        "response": "refuse the request with status 400 or 413 before reading its body"
+        "response": "refuse the request with status 400 or 413 before reading its body",
+        "weight_minor": 75,
+        "flag_id": null
       }
     },
     {
@@ -754,7 +861,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -774,7 +882,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -794,7 +903,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -814,7 +924,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -834,7 +945,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -854,7 +966,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -874,7 +987,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -894,7 +1008,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -914,7 +1029,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -934,7 +1050,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -954,7 +1071,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -974,7 +1092,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -994,7 +1113,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1014,7 +1134,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1034,7 +1155,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1054,7 +1176,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1074,7 +1197,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1094,7 +1218,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1114,7 +1239,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1134,7 +1260,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1154,7 +1281,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1174,7 +1302,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1194,7 +1323,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1214,7 +1344,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1234,7 +1365,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1254,7 +1386,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1274,7 +1407,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1294,7 +1428,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1314,7 +1449,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1334,7 +1470,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1354,7 +1491,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1374,7 +1512,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1394,7 +1533,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1414,7 +1554,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1434,7 +1575,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1454,7 +1596,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1474,7 +1617,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1494,7 +1638,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1514,7 +1659,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1534,7 +1680,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1554,7 +1701,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1574,7 +1722,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1594,7 +1743,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1614,7 +1764,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1634,7 +1785,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1654,7 +1806,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": true,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
@@ -1674,7 +1827,8 @@
         "state": "implemented",
         "runner": "unittest",
         "negative": false,
-        "witness_scenario_ids": []
+        "witness_scenario_ids": [],
+        "flag_states": []
       }
     },
     {
