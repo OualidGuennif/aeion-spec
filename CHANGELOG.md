@@ -6,6 +6,10 @@ dates them at release time. Spec: knowledge/policies/engineering.md
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+- feat(spec,hooks): AxiomSpec 0.3 migration, PROJECT-010 import, axiom.lock.json & org-mode doc-gate (#20)
+
 ## [0.2.7] - 2026-12-22
 
 - security(ci): install Python deps from a hash-locked lockfile (AEI-74) (#18)
