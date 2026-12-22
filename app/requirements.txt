@@ -1,7 +1,7 @@
 # Direct pins only. CI and the README install app/requirements.lock (hashed, transitives included);
 # regenerate it as knowledge/operations/build-and-test.md "Python dependency lock" says.
-fastapi==0.163.1
-uvicorn==0.54.0
-litellm==1.109.1
+fastapi==0.165.2
+uvicorn==0.56.0
+litellm==1.112.3
 jsonschema==4.26.0
 cryptography==50.0.2
