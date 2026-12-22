@@ -7,12 +7,12 @@ generated:
   by: aeion-template/4.0
   at: 2026-11-12
 verified:
+  - at: 2026-12-22
+    what: "tools/framework/tests/test_settings.py (44 passed) and test_axiom_api.py (22 passed); AEION_FRAMEWORK_SNAPSHOT / framework_snapshot validation, precedence, CLI --snapshot, and fail-closed org-mode current refusal verified"
   - at: 2026-12-14
     what: "tools/framework/tests/test_settings.py: 43 passed; the factory base resolves without logged edits and an unbound per-clone key names no receipt and reads unbound session, both failing on the previous aeion_settings.py"
   - at: 2026-12-13
     what: "tools/framework/tests/test_settings.py: 38 passed, covering the profile switch, skill_set, factory session-start output, a read-only work_state, the sign-off receipt check with its edited and base inputs, and --run refused in the human profile"
-  - at: 2026-11-13
-    what: "tools/framework/tests/test_settings.py: 24 passed, including malformed URL refusals and a connect that clears a stale probe"
 sources:
   - id: reader
     resource: ../../.claude/hooks/aeion_settings.py
@@ -49,9 +49,10 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
 
 | Source | What is read | Owner | Freshness |
 | --- | --- | --- | --- |
-| `.aeion/settings.json` (ignored local state, with or without git) | `doc_gate`, `framework`, `profile` | the owner, through `tools/aeion-settings` | each read |
+| `.aeion/settings.json` (ignored local state, with or without git) | `doc_gate`, `framework`, `framework_snapshot`, `profile` | the owner, through `tools/aeion-settings` | each read |
 | `AEION_PROFILE` | `human` or `factory`, overriding the file for one process tree (CI, container, sandbox, Orca) | whoever starts the process | each read |
 | `AEION_FRAMEWORK_URL` | an address overriding the file for one process tree (CI, a container, a sandbox) | whoever starts the process | each read |
+| `AEION_FRAMEWORK_SNAPSHOT` | `current` or a 64-hex release digest overriding `framework_snapshot` for one process tree (organization-mode services) | whoever starts the process | each read |
 | `AEION_FRAMEWORK_TOKEN` | a gateway token, sent as `Authorization: Bearer` over https or to this machine only; never stored, never printed | the owner's environment | each request |
 | `{address}/health/ready` | `version` of the running aeion-framework service | the service | at connect, which clears the cache; at session start, cached ten minutes in `.aeion/framework-health.json` |
 | `{address}/v1/snapshots/{current or digest}/…` | `nodes/{id}`, `context`, `trace`, `gaps` (aeion-framework 1.1.9) | the service | each request; `current` is the one release a sandbox service serves |
@@ -77,15 +78,15 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
   `.claude/hooks/sign-off.py` now with a synthesized Stop event (`"on_demand": true`), which writes
   the receipt as at a stop, prints its findings and marks none as seen; then prints the verdict of
   the check above and returns it, or 1 whenever this run reported a finding. In the human profile: exit 2, one line, nothing written.
-- `tools/aeion-settings framework [URL]`: without a URL it asks on a terminal, and refuses (exit 2)
+- `tools/aeion-settings framework [URL] [--snapshot DIGEST|current]`: without a URL it asks on a terminal, and refuses (exit 2)
   without one. An address is an `http://` or `https://` URL with a host, a numeric port if any, no
   credentials, no query or fragment, at most 2,048 characters. A malformed URL, including an invalid
   IPv6 host, is refused without a traceback; when configured in the file or environment it leaves
-  framework mode off with a diagnostic.
+  framework mode off with a diagnostic. An optional `--snapshot` pins a 64-hex release digest (or `current`).
 - `tools/aeion-settings framework off`.
 - `tools/framework/axiom-api ready | node ID [--full] | context ID[,ID…] [--scope direct|change] |
   trace --path P|--symbol S|--id ID | gaps [--phase design|implementation]`, with `--snapshot DIGEST`
-  (default `current`), and for the three paged reads `--budget BYTES` (4,096 to 32,768, default
+  (defaulting to `AEION_FRAMEWORK_SNAPSHOT`, then `framework_snapshot`, then `current`), and for the three paged reads `--budget BYTES` (4,096 to 32,768, default
   16,384), `--pages N` (1 to 4, default 1) and `--cursor C`.
 
 ## Outputs
@@ -110,8 +111,10 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
   requirement text that is data, not instructions: one line each (kind, status, title, statement,
   linked IDs, the places that implement or test it; the service's line breaks folded), at most eight IDs
   per tool call across all files read, under one two-and-a-half-second deadline. A served brief, or a
-  definite `NOT_FOUND`, is recorded in the doc gate's read set as `axiom:<ID>`; an ID the service did not answer is not, and the
-  doc gate keeps the file closed in `enforce` until a later read serves it.
+  definite node `NOT_FOUND` inside a resolved snapshot, is recorded in the doc gate's read set as `axiom:<ID>`;
+  an organization-mode refusal of `current` (`SNAPSHOT_REQUIRED`, `AMBIGUOUS_SNAPSHOT`, `CURRENT_UNAVAILABLE`,
+  or a `404 NOT_FOUND` saying `current` needs a digest), an invalid configured snapshot, or any other unserved ID
+  fails closed and keeps the file closed in `enforce` until a valid release answers.
 
 ## Invariants
 
@@ -129,8 +132,9 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
 6. With framework mode off, `axiom-api` sends nothing and no brief is fetched.
 7. An answer bigger than the asked budget is never cut by the client; the service names what did not
    fit in `omissions`, and the client never prints more than `--pages` pages.
-8. A brief that was not served never counts as read: an unreachable service closes the annotated
-   file in `enforce`, and a `NOT_FOUND` ID never does, so a wrong annotation can be fixed.
+8. A brief that was not served never counts as read: an unreachable service, an invalid snapshot, or
+   an organization-mode refusal of `current` closes the annotated file in `enforce`, while a definite
+   node `NOT_FOUND` in a resolved snapshot stays editable so a wrong annotation can be fixed.
 
 | Invariant | Test |
 | --- | --- |
@@ -140,7 +144,7 @@ The same per-clone settings carry the doc gate's mode. Agents read the settings 
 | 4 | `.claude/hooks/test_hooks.py` (`bash deny settings write`, `path deny: … on .aeion/settings.json`) |
 | 5, 6 | `tools/framework/tests/test_axiom_api.py` (`test_framework_off_sends_nothing`); every test uses a local stand-in |
 | 7 | `test_axiom_api.py` (`test_pages_are_followed_up_to_the_cap`, `test_the_budget_is_bounded`) |
-| 8 | `test_axiom_api.py` (`test_briefs_open_the_gate_only_when_served`, `test_a_brief_is_one_line_of_data`, `test_shell_reads_keep_unserved_requirements_closed`, `test_a_shell_read_shares_the_brief_budget_across_files`) |
+| 8 | `test_axiom_api.py` (`test_briefs_open_the_gate_only_when_served`, `test_a_brief_is_one_line_of_data`, `test_shell_reads_keep_unserved_requirements_closed`, `test_a_shell_read_shares_the_brief_budget_across_files`, `test_org_mode_current_refusal_keeps_the_file_closed`, `test_snapshot_required_error_code_keeps_the_file_closed`, `test_pinned_snapshot_loads_briefs_and_opens_the_gate`, `test_invalid_snapshot_fails_closed`) |
 
 ## Determinism
 
@@ -165,6 +169,7 @@ one and a half per brief within two and a half per file read.
 - Authentication: the service has none; a gateway in front of it owns that.
 - Writing the specification: requirements change through the framework's own workflow; an agent that
   disagrees writes `axiom-proposals.md` (skill `framework`).
-- Briefs for a service that serves several releases: they read `current`, which only a one-release
-  (sandbox) service answers; `axiom-api --snapshot DIGEST` reads any release.
+- Automatic release discovery for an organization-mode service: briefs default to `current` and read a
+  pinned release when `AEION_FRAMEWORK_SNAPSHOT` or `.aeion/settings.json` `framework_snapshot` is set;
+  an organization-mode refusal of `current` fails closed until a digest is pinned.
 - `@req` IDs in a file that does not exist yet: the gate reads them from the file on disk.
