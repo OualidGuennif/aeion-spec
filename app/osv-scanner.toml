@@ -1,8 +1,6 @@
 # Spec: knowledge/policies/security.md
-# Temporary time-bounded waiver (1 month, approved by owner 2026-11-18):
-# picomatch@4.0.7 is npm's latest release with no upstream patch yet (micromatch/picomatch#194 open).
-# Pulled transitively by @flue/cli -> @flue/vite -> vite/tinyglobby; unreachable from untrusted user globs.
+# hono 4.13.26 has the fix; it leaves the 14-day quarantine on 2026-12-26T13:21Z. AEI-81 bumps it and removes this entry.
 [[IgnoredVulns]]
-id = "GHSA-fc5q-39xc-vjpf"
-ignoreUntil = 2026-12-18
-reason = "No patched picomatch npm release (> 4.0.7) available yet (PR #194 open); confined to @flue/cli/@flue/vite local bundler, unreachable from untrusted user globs."
+id = "GHSA-fchq-xxfc-3c5m"
+ignoreUntil = 2026-12-30
+reason = "Low (CVSS 3.7), limited to hono's AWS Lambda / Lambda@Edge adapters; no import of them found in this repo or in Flue 2.3.0. Validated by SecOps Sentinel 2026-12-22."
